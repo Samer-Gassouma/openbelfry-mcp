@@ -1,0 +1,36 @@
+{
+  "name": "openbelfry-mcp",
+  "version": "0.1.0",
+  "description": "Lightweight MCP server for OpenBelfry: grounded repository context plus authenticated Belfry tools",
+  "type": "module",
+  "bin": {
+    "openbelfry-mcp": "./dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "data"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "dev": "tsx src/cli.ts",
+    "start": "node dist/cli.js",
+    "index": "tsx scripts/build-index.ts",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "@noble/curves": "^1.9.7",
+    "@noble/hashes": "^1.8.2",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "tsx": "^4.23.16",
+    "typescript": "^5.9.3",
+    "vitest": "^3.2.7"
+  }
+}

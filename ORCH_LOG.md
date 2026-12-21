@@ -195,3 +195,23 @@ Final verification: `npm run typecheck && npm run build && npm test`
 ```
 
 No git commit performed.
+
+### 8. Zero-flag default Belfry domain (`valleyofthecommons.com`) + VS Code client config
+- **Default domain**: added `DEFAULT_BELFRY_DOMAIN` and `resolveBelfryDomain(belfryArg?)` in
+  `src/auth/session.ts` — precedence is `--belfry`, then `OPENBELFRY_DOMAIN`, then
+  `valleyofthecommons.com`. `setup` and `login` now work with zero arguments; `cli.ts`,
+  `connect_belfry` (domain optional), `setupCommand` and all error/help/guidance messages use
+  the resolver. `--belfry` is presented only as an optional override for self-hosted/local
+  belfries. Added `OPENBELFRY_ORIGIN` as the local/mock discovery-origin override.
+- **`--client vscode`**: added `vscode` to `--client` (`claude|cursor|codex|vscode|opencode|all|none`,
+  included in `all`) printing/merging `{"servers":{"openbelfry":{"type":"stdio","command":"node",
+  "args":["<abs dist/cli.js>"]}}}` into `.vscode/mcp.json` with `--write-config`.
+- **Tests** (`tests/auth.test.ts` 19, `tests/setup-flow.test.ts` 14, `tests/mcp-stdio.test.ts` 7):
+  resolver default/env/flag precedence; zero-flag CLI `setup` and `login` against a mock via
+  `OPENBELFRY_ORIGIN`; `--client vscode` printed JSON (`servers.openbelfry.type === "stdio"`) and
+  `--write-config` merge of existing `.vscode/mcp.json` servers; `connect_belfry` without a
+  domain returns `valleyofthecommons.com` + `openbelfry-mcp setup` guidance.
+- **Docs**: `README.md` now leads with zero-flag `openbelfry-mcp setup`, documents the default
+  domain/optional `--belfry`, and adds a VS Code configuration section.
+- **Verification**: `npm run typecheck && npm run build && npm test` — 5 files, 54/54 tests pass.
+No git commit performed.

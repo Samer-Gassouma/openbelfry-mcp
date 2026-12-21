@@ -13,6 +13,8 @@ import {
   loadSession,
   normalizeBelfryInput,
   requireSession,
+  resolveBelfryDomain,
+  setupCommand,
   saveSession,
   sessionPath,
   type BelfrySession,
@@ -50,6 +52,35 @@ afterEach(() => {
   } catch {
     // ignore
   }
+});
+
+describe("Belfry domain resolution and setup command", () => {
+  const originalDomain = process.env.OPENBELFRY_DOMAIN;
+  afterEach(() => {
+    if (originalDomain === undefined) delete process.env.OPENBELFRY_DOMAIN;
+    else process.env.OPENBELFRY_DOMAIN = originalDomain;
+  });
+
+  it("defaults to valleyofthecommons.com", () => {
+    delete process.env.OPENBELFRY_DOMAIN;
+    expect(resolveBelfryDomain()).toBe("valleyofthecommons.com");
+    expect(resolveBelfryDomain(undefined)).toBe("valleyofthecommons.com");
+    expect(setupCommand()).toBe("openbelfry-mcp setup");
+    expect(setupCommand("valleyofthecommons.com")).toBe("openbelfry-mcp setup");
+  });
+
+  it("respects OPENBELFRY_DOMAIN when no --belfry flag is given", () => {
+    delete process.env.OPENBELFRY_DOMAIN;
+    process.env.OPENBELFRY_DOMAIN = "  selfhosted.example  ";
+    expect(resolveBelfryDomain()).toBe("selfhosted.example");
+    expect(setupCommand("selfhosted.example")).toBe("openbelfry-mcp setup --belfry selfhosted.example");
+  });
+
+  it("prefers the --belfry override over OPENBELFRY_DOMAIN", () => {
+    process.env.OPENBELFRY_DOMAIN = "env.example";
+    expect(resolveBelfryDomain("flag.example")).toBe("flag.example");
+    expect(resolveBelfryDomain("  ")).toBe("env.example");
+  });
 });
 
 describe("PKCE S256", () => {

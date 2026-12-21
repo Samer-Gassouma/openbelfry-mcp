@@ -73,12 +73,13 @@ function textOf(result: unknown): string {
 async function withClient<T>(
   sessionPath: string,
   fn: (client: Client) => Promise<T>,
+  extraEnv: Record<string, string> = {},
 ): Promise<T> {
   const transport = new StdioClientTransport({
     command: process.execPath,
     args: [CLI_PATH],
     cwd: PROJECT_ROOT,
-    env: envWith({ OPENBELFRY_SESSION_PATH: sessionPath }),
+    env: envWith({ OPENBELFRY_SESSION_PATH: sessionPath, ...extraEnv }),
     stderr: "pipe",
   });
   let stderr = "";
@@ -572,6 +573,28 @@ describe("MCP protocol over stdio (real built server)", () => {
       const oauthBody = JSON.parse(textOf(oauth)) as Record<string, unknown>;
       expect(oauthBody.authorizeUrl).toBe("https://apps.example.org/api/oauth/authorize");
     });
+
+    // No domain argument: defaults to valleyofthecommons.com and zero-flag setup guidance.
+    await withClient(
+      tempSessionPath(),
+      async (client) => {
+        const result = await client.callTool({ name: "connect_belfry", arguments: {} });
+        expect(result.isError).toBeFalsy();
+        const body = JSON.parse(textOf(result)) as Record<string, unknown>;
+        expect(body.authenticated).toBe(false);
+        expect(body.domain).toBe("valleyofthecommons.com");
+        expect(body.command).toBe("openbelfry-mcp setup");
+        expect(body.authorizeUrl).toBe(
+          "https://belfry.valleyofthecommons.com/connect/authorize",
+        );
+        expect(body.approvalUrl).toBe("https://belfry.valleyofthecommons.com/apps");
+        const instructions = (body.instructions as string[]).join("\n");
+        expect(instructions).toContain("openbelfry-mcp setup");
+        expect(instructions).toContain("--belfry");
+        expect(instructions).toContain("self-hosted");
+      },
+      { OPENBELFRY_DOMAIN: "" },
+    );
 
     // Authenticated: returns session summary.
     const sessionPath = tempSessionPath();

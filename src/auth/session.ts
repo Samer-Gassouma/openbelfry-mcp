@@ -67,8 +67,35 @@ export class AuthError extends Error {
   }
 }
 
+export const DEFAULT_BELFRY_DOMAIN = "valleyofthecommons.com";
+
+/**
+ * Resolve the Belfry domain used by setup/login/guidance:
+ * --belfry when given, else OPENBELFRY_DOMAIN, else valleyofthecommons.com.
+ */
+export function resolveBelfryDomain(belfryArg?: string | null): string {
+  const fromFlag = belfryArg?.trim();
+  if (fromFlag) return fromFlag;
+  const fromEnv = process.env.OPENBELFRY_DOMAIN?.trim();
+  if (fromEnv) return fromEnv;
+  return DEFAULT_BELFRY_DOMAIN;
+}
+
+/**
+ * Suggested setup command. The default Belfry needs no flags; --belfry is only an optional
+ * override for self-hosted or local belfries.
+ */
 export function setupCommand(domain?: string): string {
-  return `openbelfry-mcp setup --belfry ${domain || "<domain>"}`;
+  const raw = domain?.trim();
+  if (!raw) return "openbelfry-mcp setup";
+  let normalized = raw;
+  try {
+    normalized = normalizeBelfryInput(raw).domain;
+  } catch {
+    // keep raw
+  }
+  if (normalized === DEFAULT_BELFRY_DOMAIN) return "openbelfry-mcp setup";
+  return `openbelfry-mcp setup --belfry ${raw}`;
 }
 
 /** Backwards-compatible alias: setup and login share the same browser auth flow. */
@@ -260,7 +287,8 @@ export function requireSession(nowMs: number = Date.now()): BelfrySession {
   const session = loadSession();
   if (!session) {
     throw new AuthError(
-      `Not signed in to Belfry. Run: ${setupCommand()}`,
+      `Not signed in to Belfry. Run: ${setupCommand()} ` +
+        `(use --belfry <domain> only for self-hosted/local belfries)`,
       "not_authenticated",
     );
   }

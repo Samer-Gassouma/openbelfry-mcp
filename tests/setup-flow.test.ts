@@ -1,9 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   BrowserAuthError,
   runBrowserAuthFlow,
@@ -775,4 +777,207 @@ describe("browser auth flow (real mock Belfry HTTP server)", () => {
     expect(authError.message).toMatch(/Direct sign-in URL: \S+/);
     expect(savedSession().exists()).toBe(false);
   });
+});
+
+
+// ── CLI-level zero-flag setup/login + --client vscode ─────────────────────────────────────
+const CLI_PATH = resolve(dirname(fileURLToPath(import.meta.url)), "..", "dist", "cli.js");
+
+interface CliResult {
+  code: number | null;
+  stdout: string;
+  stderr: string;
+}
+
+function cliEnv(extra: Record<string, string | undefined>): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (value !== undefined) env[key] = value;
+  }
+  for (const [key, value] of Object.entries(extra)) {
+    if (value === undefined) delete env[key];
+    else env[key] = value;
+  }
+  return env;
+}
+
+function runCli(
+  args: string[],
+  opts: { env?: Record<string, string | undefined>; cwd?: string } = {},
+): Promise<CliResult> {
+  return new Promise((resolvePromise, reject) => {
+    const child = spawn(process.execPath, [CLI_PATH, ...args], {
+      cwd: opts.cwd ?? process.cwd(),
+      env: cliEnv(opts.env ?? {}),
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (chunk: Buffer) => {
+      stdout += chunk.toString();
+    });
+    child.stderr.on("data", (chunk: Buffer) => {
+      stderr += chunk.toString();
+    });
+    child.on("error", reject);
+    child.on("close", (code) => resolvePromise({ code, stdout, stderr }));
+  });
+}
+
+/** Run `setup --no-browser` and complete the sign-in by hitting the printed authorize URL. */
+function runSetupAgainstMock(
+  mock: MockBelfry,
+  args: string[],
+  env: Record<string, string | undefined>,
+  cwd?: string,
+): Promise<CliResult> {
+  return new Promise((resolvePromise, reject) => {
+    const child = spawn(process.execPath, [CLI_PATH, "setup", ...args], {
+      cwd: cwd ?? process.cwd(),
+      env: cliEnv(env),
+    });
+    let stdout = "";
+    let stderr = "";
+    let completed = false;
+    let driven = false;
+    let timer: NodeJS.Timeout | undefined;
+    const finish = (code: number | null) => {
+      if (completed) return;
+      completed = true;
+      if (timer) clearTimeout(timer);
+      resolvePromise({ code, stdout, stderr });
+    };
+    timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      finish(null);
+    }, 15_000);
+    const maybeAuthorize = () => {
+      if (driven) return;
+      const match = stdout.match(/Open this URL in a browser:\n(\S+)/);
+      if (!match || !match[1]) return;
+      driven = true;
+      const url = match[1];
+      void (async () => {
+        try {
+          const authorizeRes = await fetch(url, { redirect: "manual" });
+          const callbackUrl = authorizeRes.headers.get("location");
+          if (!callbackUrl) throw new Error(`No callback redirect (HTTP ${authorizeRes.status})`);
+          const callbackRes = await fetch(callbackUrl, { redirect: "manual" });
+          await callbackRes.text();
+        } catch (error) {
+          child.kill("SIGKILL");
+          reject(
+            new Error(
+              `failed driving authorize for ${url}: ${(error as Error).message}\nstdout:\n${stdout}\nstderr:\n${stderr}`,
+            ),
+          );
+        }
+      })();
+    };
+    child.stdout.on("data", (chunk: Buffer) => {
+      stdout += chunk.toString();
+      maybeAuthorize();
+    });
+    child.stderr.on("data", (chunk: Buffer) => {
+      stderr += chunk.toString();
+    });
+    child.on("error", reject);
+    child.on("close", (code) => finish(code));
+  });
+}
+
+describe("CLI zero-flag setup/login and vscode client", () => {
+  it("setup without --belfry uses valleyofthecommons.com against a mock origin override", async () => {
+    const mock = await startMockBelfry("notLoggedIn");
+    activeMocks.push(mock);
+    const port = await getFreePort();
+    const result = await runSetupAgainstMock(
+      mock,
+      ["--no-browser", "--client", "none", "--port", String(port)],
+      {
+        OPENBELFRY_SESSION_PATH: process.env.OPENBELFRY_SESSION_PATH,
+        OPENBELFRY_DOMAIN: undefined,
+        OPENBELFRY_ORIGIN: mock.url,
+      },
+    );
+    expect(result.code, result.stderr).toBe(0);
+    expect(result.stdout).toContain("Signed in to valleyofthecommons.com");
+    const saved = savedSession().json();
+    expect(saved.domain).toBe("valleyofthecommons.com");
+    expect(saved.pubkey).toBe(PUBKEY);
+  }, 20_000);
+
+  it("login without --belfry uses valleyofthecommons.com (headless against mock)", async () => {
+    const mock = await startMockBelfry("notLoggedIn");
+    activeMocks.push(mock);
+    const result = await runCli(
+      ["login", "--token", "headless-token", "--pubkey", PUBKEY],
+      {
+        env: {
+          OPENBELFRY_SESSION_PATH: process.env.OPENBELFRY_SESSION_PATH,
+          OPENBELFRY_DOMAIN: undefined,
+          OPENBELFRY_ORIGIN: mock.url,
+        },
+      },
+    );
+    expect(result.code, result.stderr).toBe(0);
+    expect(result.stdout).toContain("valleyofthecommons.com");
+    const saved = savedSession().json();
+    expect(saved.domain).toBe("valleyofthecommons.com");
+    expect(saved.mode).toBe("headless");
+  }, 20_000);
+
+  it("--client vscode prints valid JSON with servers.openbelfry.type === stdio", async () => {
+    const mock = await startMockBelfry("notLoggedIn");
+    activeMocks.push(mock);
+    const port = await getFreePort();
+    const result = await runSetupAgainstMock(
+      mock,
+      ["--no-browser", "--client", "vscode", "--port", String(port)],
+      {
+        OPENBELFRY_SESSION_PATH: process.env.OPENBELFRY_SESSION_PATH,
+        OPENBELFRY_DOMAIN: undefined,
+        OPENBELFRY_ORIGIN: mock.url,
+      },
+    );
+    expect(result.code, result.stderr).toBe(0);
+    const start = result.stdout.indexOf('{\n  "servers"');
+    expect(start).toBeGreaterThanOrEqual(0);
+    const end = result.stdout.lastIndexOf("}") + 1;
+    const parsed = JSON.parse(result.stdout.slice(start, end)) as {
+      servers: { openbelfry: { type: string; command: string; args: string[] } };
+    };
+    expect(parsed.servers.openbelfry.type).toBe("stdio");
+    expect(parsed.servers.openbelfry.command).toBe("node");
+    expect(parsed.servers.openbelfry.args[0]).toMatch(/dist[\\/]cli\.js$/);
+  }, 20_000);
+
+  it("--client vscode --write-config writes .vscode/mcp.json and merges existing servers", async () => {
+    const mock = await startMockBelfry("notLoggedIn");
+    activeMocks.push(mock);
+    const cwd = mkdtempSync(join(tmpdir(), "openbelfry-vscode-"));
+    mkdirSync(join(cwd, ".vscode"), { recursive: true });
+    writeFileSync(
+      join(cwd, ".vscode", "mcp.json"),
+      JSON.stringify({ servers: { other: { command: "node", args: ["other.js"] } } }, null, 2),
+    );
+    const port = await getFreePort();
+    const result = await runSetupAgainstMock(
+      mock,
+      ["--no-browser", "--client", "vscode", "--write-config", "--port", String(port)],
+      {
+        OPENBELFRY_SESSION_PATH: process.env.OPENBELFRY_SESSION_PATH,
+        OPENBELFRY_DOMAIN: undefined,
+        OPENBELFRY_ORIGIN: mock.url,
+      },
+      cwd,
+    );
+    expect(result.code, result.stderr).toBe(0);
+    const config = JSON.parse(readFileSync(join(cwd, ".vscode", "mcp.json"), "utf8")) as {
+      servers: Record<string, { type?: string; command?: string; args?: string[] }>;
+    };
+    expect(config.servers.other?.command).toBe("node");
+    expect(config.servers.openbelfry?.type).toBe("stdio");
+    expect(config.servers.openbelfry?.command).toBe("node");
+    expect(config.servers.openbelfry?.args?.[0]).toMatch(/dist[\\/]cli\.js$/);
+  }, 20_000);
 });

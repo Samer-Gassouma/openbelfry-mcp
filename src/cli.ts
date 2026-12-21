@@ -3,9 +3,9 @@
  * openbelfry-mcp CLI
  *
  *   openbelfry-mcp [serve] [--http] [--port 3456]   MCP server (stdio default, Streamable HTTP optional)
- *   openbelfry-mcp setup --belfry <domain> [--mode connect|oauth] [--client claude|cursor|codex|opencode|all|none]
+ *   openbelfry-mcp setup [--belfry <domain>] [--mode connect|oauth] [--client claude|cursor|codex|vscode|opencode|all|none]
  *                         [--write-config] [--silent] [--no-browser] [--port <n>] [--timeout <sec>]
- *   openbelfry-mcp login --belfry <domain> [--mode connect|oauth] [--silent] [--no-browser]
+ *   openbelfry-mcp login [--belfry <domain>] [--mode connect|oauth] [--silent] [--no-browser]
  *                         [--token T] [--pubkey HEX] [--bunker-url URL] [--nip98-secret HEX]
  *   openbelfry-mcp logout
  *   openbelfry-mcp status
@@ -22,6 +22,7 @@ import {
   isExpired,
   loadSession,
   normalizeBelfryInput,
+  resolveBelfryDomain,
   saveSession,
   sessionPath,
   setupCommand,
@@ -45,18 +46,21 @@ Usage:
       Start the MCP server. Default: stdio transport. --http serves Streamable HTTP at
       http://127.0.0.1:<port>/mcp (default port 3456).
 
-  openbelfry-mcp setup --belfry <domain> [options]
-      One-command browser sign-in + MCP client setup. Opens Belfry's normal sign-in page
+  openbelfry-mcp setup [options]
+      One-command browser sign-in + MCP client setup. Uses valleyofthecommons.com by default
+      (override with --belfry for a self-hosted/local belfry, or OPENBELFRY_DOMAIN).
+      Opens Belfry's normal sign-in page
       (/connect/authorize, no prompt=none), which reuses an existing browser session or asks
       you to sign in and shows the app approval UI. The callback redirect_uri
       (http://127.0.0.1:<port>/callback, default port 43123) must be approved once at
       https://belfry.<domain>/apps. If port 43123 is busy, an ephemeral port is used and
       logged to stderr.
       Options:
-        --belfry <domain>      Belfry domain (or full https:// URL for local testing) [required]
+        --belfry <domain>      Optional override for a self-hosted/local belfry (or full
+                               https:// URL for local testing). Default: valleyofthecommons.com
         --mode connect|oauth   connect = belfry.<domain>/connect/* (default);
                                oauth = apps.<domain>/api/oauth/* (Bearer + refresh)
-        --client <name>        claude | cursor | codex | opencode | all | none (default: all)
+        --client <name>        claude | cursor | codex | vscode | opencode | all | none (default: all)
         --write-config         Write client config files instead of only printing snippets
         --silent               Try prompt=none first (existing browser session only); on
                                login_required, 302 to the normal sign-in page
@@ -67,8 +71,9 @@ Usage:
         --client-id <id>       OAuth client_id (default: openbelfry-mcp)
         --nip05 <name@domain>  Optional NIP-05 address to record in the session
 
-  openbelfry-mcp login --belfry <domain> [options]
-      Same browser sign-in flow as setup (normal /connect/authorize page by default; --silent
+  openbelfry-mcp login [options]
+      Same browser sign-in flow as setup, using the same default domain and optional --belfry
+      override (normal /connect/authorize page by default; --silent
       opts into prompt=none; default callback port 43123; redirect_uri approved once at
       https://belfry.<domain>/apps) without MCP client config output. Also supports headless
       flags:
@@ -88,6 +93,8 @@ Usage:
       Refresh data/index.json from the OpenBelfry repositories (default ${DEFAULT_REPOS_DIR}).
 
 Environment:
+  OPENBELFRY_DOMAIN         Override the default Belfry domain (valleyofthecommons.com)
+  OPENBELFRY_ORIGIN         Override the origin used for discovery (local/mock testing)
   OPENBELFRY_SESSION_PATH   Override the session file path
   OPENBELFRY_INDEX_PATH     Override data/index.json path
   OPENBELFRY_REPOS_DIR      Default repos directory for build-index
@@ -164,8 +171,8 @@ function printSignInCredentials(session: BelfrySession): void {
 }
 
 // ── MCP client config (setup) ─────────────────────────────────────────────────────────────
-type McpClientName = "claude" | "cursor" | "codex" | "opencode";
-const ALL_CLIENTS: readonly McpClientName[] = ["claude", "cursor", "codex", "opencode"];
+type McpClientName = "claude" | "cursor" | "codex" | "vscode" | "opencode";
+const ALL_CLIENTS: readonly McpClientName[] = ["claude", "cursor", "codex", "vscode", "opencode"];
 
 function isMcpClientName(value: string): value is McpClientName {
   return (ALL_CLIENTS as readonly string[]).includes(value);
@@ -190,6 +197,8 @@ function clientConfigPath(client: McpClientName): string {
       return join(process.cwd(), ".cursor", "mcp.json");
     case "codex":
       return join(homeDir(), ".codex", "config.toml");
+    case "vscode":
+      return join(process.cwd(), ".vscode", "mcp.json");
     case "opencode":
       return join(process.cwd(), "opencode.json");
   }
@@ -200,6 +209,22 @@ function mcpServersJson(entry: string): string {
     {
       mcpServers: {
         openbelfry: {
+          command: "node",
+          args: [entry],
+        },
+      },
+    },
+    null,
+    2,
+  );
+}
+
+function vscodeJson(entry: string): string {
+  return JSON.stringify(
+    {
+      servers: {
+        openbelfry: {
+          type: "stdio",
           command: "node",
           args: [entry],
         },
@@ -250,6 +275,10 @@ function printClientConfig(client: McpClientName, entry: string): void {
     case "codex":
       console.log(`# Codex (${path})`);
       console.log(codexToml(entry).trimEnd());
+      break;
+    case "vscode":
+      console.log(`# VS Code (${path})`);
+      console.log(vscodeJson(entry));
       break;
     case "opencode":
       console.log(`# OpenCode (${path})`);
@@ -317,6 +346,14 @@ function writeClientConfig(client: McpClientName, entry: string): string {
     });
     return file;
   }
+  if (client === "vscode") {
+    writeJsonConfig(file, (obj) => {
+      const servers = isPlainObject(obj.servers) ? { ...obj.servers } : {};
+      servers.openbelfry = { type: "stdio", command: "node", args: [entry] };
+      obj.servers = servers;
+    });
+    return file;
+  }
   if (client === "opencode") {
     writeJsonConfig(file, (obj) => {
       const mcp = isPlainObject(obj.mcp) ? { ...obj.mcp } : {};
@@ -335,20 +372,23 @@ function parseClients(value: unknown): McpClientName[] {
   if (raw === "none") return [];
   if (!isMcpClientName(raw)) {
     throw new Error(
-      "--client must be one of: claude, cursor, codex, opencode, all, none",
+      "--client must be one of: claude, cursor, codex, vscode, opencode, all, none",
     );
   }
   return [raw];
 }
 
+function originOverride(): string | undefined {
+  const override = process.env.OPENBELFRY_ORIGIN?.trim();
+  return override ? override.replace(/\/+$/, "") : undefined;
+}
+
 async function cmdSetup(values: Record<string, string | boolean | undefined>): Promise<void> {
-  const belfryArg = (values.belfry as string | undefined) ?? process.env.OPENBELFRY_DOMAIN;
-  if (!belfryArg) {
-    throw new Error("setup requires --belfry <domain>");
-  }
+  const belfryArg = resolveBelfryDomain(values.belfry as string | undefined);
   const { domain, origin } = normalizeBelfryInput(belfryArg);
+  const effectiveOrigin = originOverride() ?? origin;
   const clients = parseClients(values.client);
-  const result = await runCliBrowserAuth(values, domain, origin);
+  const result = await runCliBrowserAuth(values, domain, effectiveOrigin);
   const session = result.session;
   printSessionSummary(session, "Signed in to");
   printSignInCredentials(session);
@@ -377,11 +417,9 @@ async function cmdSetup(values: Record<string, string | boolean | undefined>): P
 }
 
 async function cmdLogin(values: Record<string, string | boolean | undefined>): Promise<void> {
-  const belfryArg = (values.belfry as string | undefined) ?? process.env.OPENBELFRY_DOMAIN;
-  if (!belfryArg) {
-    throw new Error("login requires --belfry <domain>");
-  }
-  const { domain, origin } = normalizeBelfryInput(belfryArg);
+  const belfryArg = resolveBelfryDomain(values.belfry as string | undefined);
+  const { domain, origin: normalizedOrigin } = normalizeBelfryInput(belfryArg);
+  const origin = originOverride() ?? normalizedOrigin;
   const discovery = await fetchDiscovery(origin);
   const apiBaseUrl = apiBaseFrom(origin, domain, discovery);
   const clientId = (values["client-id"] as string | undefined) || "openbelfry-mcp";

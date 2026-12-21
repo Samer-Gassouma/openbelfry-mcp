@@ -7,8 +7,11 @@ and four Belfry auth tools (`connect_belfry` plus fail-closed `whoami`, `check_p
 ## One-command setup: browser sign-in + MCP config
 
 ```bash
-openbelfry-mcp setup --belfry example.org
+openbelfry-mcp setup
 ```
+
+Zero flags required: it signs in to `valleyofthecommons.com` by default. Use `--belfry <domain>`
+only as an optional override for a self-hosted/local belfry, or set `OPENBELFRY_DOMAIN`.
 
 `setup` does the whole flow in one go:
 
@@ -39,23 +42,23 @@ openbelfry-mcp setup --belfry example.org
      exits non-zero with the direct sign-in URL and a note that the app/redirect URI must be
      approved at `https://belfry.<domain>/apps`. State mismatches always return HTTP 400 (CSRF
      protection) and never save a session.
-4. Prints ready-to-paste MCP client config for Claude Code, Cursor, Codex and OpenCode (or
-   writes it with `--write-config`).
+4. Prints ready-to-paste MCP client config for Claude Code, Cursor, Codex, VS Code and OpenCode
+   (or writes it with `--write-config`).
 
 ### `setup` options
 
 ```
-openbelfry-mcp setup --belfry <domain> [--mode connect|oauth]
-  [--client claude|cursor|codex|opencode|all|none] [--write-config]
+openbelfry-mcp setup [--belfry <domain>] [--mode connect|oauth]
+  [--client claude|cursor|codex|vscode|opencode|all|none] [--write-config]
   [--silent] [--no-browser] [--port <n>] [--timeout <sec>]
 ```
 
 | Option | Meaning |
 | --- | --- |
-| `--belfry <domain>` | Belfry domain (or full `https://` URL for local/mock testing). Also read from `OPENBELFRY_DOMAIN`. |
+| `--belfry <domain>` | Optional override for a self-hosted/local Belfry domain (or full `https://` URL for local/mock testing). Default: `valleyofthecommons.com`; also read from `OPENBELFRY_DOMAIN` (`--belfry` wins). |
 | `--mode connect\|oauth` | `connect` (default) uses `belfry.<domain>/connect/{authorize,token}` and saves a `bunkerUrl`; `oauth` uses `apps.<domain>/api/oauth/*` and saves Bearer `accessToken` + `refreshToken`. |
-| `--client <name>` | `claude`, `cursor`, `codex`, `opencode`, `all` (default), or `none`. |
-| `--write-config` | Write config files instead of only printing snippets: Claude `.mcp.json`, Cursor `.cursor/mcp.json`, Codex `~/.codex/config.toml`, OpenCode `opencode.json`. |
+| `--client <name>` | `claude`, `cursor`, `codex`, `vscode`, `opencode`, `all` (default, includes `vscode`), or `none`. |
+| `--write-config` | Write config files instead of only printing snippets: Claude `.mcp.json`, Cursor `.cursor/mcp.json`, Codex `~/.codex/config.toml`, VS Code `.vscode/mcp.json` (merges existing servers), OpenCode `opencode.json`. |
 | `--silent` | Opt-in: try `prompt=none` first; on `login_required`, 302 to the normal `/connect/authorize` page with fresh PKCE + state. |
 | `--interactive` | Accepted as an alias for the default flow (no-op). |
 | `--no-browser` | Do not launch a browser; print the authorize URL instead. |
@@ -66,17 +69,20 @@ Other flags: `--client-id <id>` (default `openbelfry-mcp`) and `--nip05 <name@do
 
 ### `login` (same flow, plus headless flags)
 
-`openbelfry-mcp login --belfry <domain>` uses the exact same `runBrowserAuthFlow` as `setup`
+`openbelfry-mcp login` uses the exact same `runBrowserAuthFlow` as `setup` with the same
+zero-flag default (`valleyofthecommons.com`) and optional `--belfry <domain>` override
 (normal `/connect/authorize` page without `prompt=none` by default, opt-in `--silent` with
 `login_required` → 302 fallback, default callback port `43123`, `redirect_uri` approved once at
 `https://belfry.<domain>/apps`, state validation, 0600 session save) and also keeps headless
 flags:
 
 ```bash
-# Browser sign-in (same flow as setup)
+# Browser sign-in (same flow as setup, default valleyofthecommons.com)
+openbelfry-mcp login
 openbelfry-mcp login --belfry example.org --mode oauth
 
 # Headless (no browser): save token/pubkey/bunker/NIP-98 key directly
+openbelfry-mcp login --token <token> --pubkey <64-hex>
 openbelfry-mcp login --belfry example.org --token <token> --pubkey <64-hex>
 openbelfry-mcp login --belfry example.org --bunker-url 'bunker://...' --pubkey <64-hex>
 
@@ -92,7 +98,8 @@ Headless flags: `--token`, `--pubkey`, `--bunker-url`, `--nip98-secret`, `--expi
 The session is stored at `~/.config/openbelfry-mcp/session.json` (mode `0600`; override with
 `OPENBELFRY_SESSION_PATH`). A bare 2-label domain like `belfry.sh` is kept as-is; service
 prefixes (`belfry.`, `apps.`, `pass.`, …) are stripped only for 3+ label hostnames
-(`belfry.valleyofthecommons.com` → `valleyofthecommons.com`).
+(`belfry.valleyofthecommons.com` → `valleyofthecommons.com`). For local/mock testing the
+discovery origin can be overridden with `OPENBELFRY_ORIGIN`.
 
 ## Install & build
 
@@ -119,8 +126,8 @@ node /home/ivan/openbelfry-dev-kit/openbelfry-mcp/dist/cli.js --http --port 3456
 
 ## MCP client configuration
 
-`openbelfry-mcp setup --belfry <domain> [--client ...] [--write-config]` prints or writes these
-for you. Manual snippets (all run the built stdio server with
+`openbelfry-mcp setup [--client ...] [--write-config]` prints or writes these
+for you (default domain `valleyofthecommons.com`; add `--belfry <domain>` only for self-hosted/local). Manual snippets (all run the built stdio server with
 `node /home/ivan/openbelfry-dev-kit/openbelfry-mcp/dist/cli.js`):
 
 ### Claude Code
@@ -167,6 +174,23 @@ command = "node"
 args = ["/home/ivan/openbelfry-dev-kit/openbelfry-mcp/dist/cli.js"]
 ```
 
+### VS Code
+
+`.vscode/mcp.json` (the `servers` key is VS Code's MCP format; `--client vscode`
+prints this and `--write-config` merges it into any existing servers):
+
+```json
+{
+  "servers": {
+    "openbelfry": {
+      "type": "stdio",
+      "command": "node",
+      "args": ["/home/ivan/openbelfry-dev-kit/openbelfry-mcp/dist/cli.js"]
+    }
+  }
+}
+```
+
 ### OpenCode
 
 `opencode.json`:
@@ -193,14 +217,14 @@ args = ["/home/ivan/openbelfry-dev-kit/openbelfry-mcp/dist/cli.js"]
 | `get_api_endpoints` | None | Verified endpoint catalog (method, path, host, service, auth, purpose, source); optional filter. |
 | `search_docs` | None | Local BM25 search over indexed OpenBelfry docs; compact excerpts (≤240 chars) only. |
 | `get_feature_recipe` | None | Files to touch, checklist and test commands for `add-onboarding-endpoint`, `add-chat-tab`, `integrate-belfry-signin`, `export-csv`. |
-| `connect_belfry` | None (checks session) | Returns `{authenticated: true, domain, pubkey, npub, mode, expiresAt}` when a valid session exists; otherwise returns structured setup instructions with `openbelfry-mcp setup --belfry <domain>` and the Belfry authorize endpoint URL (never blocks stdio). |
+| `connect_belfry` | None (checks session) | Returns `{authenticated: true, domain, pubkey, npub, mode, expiresAt}` when a valid session exists; otherwise returns structured setup instructions with `openbelfry-mcp setup` (default `valleyofthecommons.com`, optional `--belfry <domain>` for self-hosted/local) and the Belfry authorize endpoint URL (never blocks stdio). |
 | `whoami` | Session | Authenticated member profile, NIP-05, membership, passes, and belfry discovery summary. |
 | `check_pass` | Session | Active pass check for self (`/api/v1/me`) or another 64-hex pubkey (`/api/v1/whois` + guardrail fallback). |
 | `export_data_csv` | Session | RFC 4180 CSV export of `summary`, `profile`, `passes`, or `sessions`. |
 
 `whoami`, `check_pass` and `export_data_csv` are strictly fail-closed: no session, an expired
 session, or missing credentials returns `isError: true` telling the caller to run
-`openbelfry-mcp setup --belfry <domain>` — they never make an unauthenticated request.
+`openbelfry-mcp setup` — they never make an unauthenticated request.
 `connect_belfry` is the non-blocking discovery/guidance tool for agents: call it first when
 unauthenticated, then ask the user to run the printed setup command in a terminal.
 
@@ -223,4 +247,6 @@ curated architecture, repo maps, endpoint catalog, and recipes. Output is determ
 paths, no timestamps or secrets). Restart the MCP server after re-indexing; `search_docs` caches
 the loaded index per process.
 
-Environment overrides: `OPENBELFRY_SESSION_PATH`, `OPENBELFRY_INDEX_PATH`, `OPENBELFRY_REPOS_DIR`.
+Environment overrides: `OPENBELFRY_DOMAIN` (default domain, overridden by `--belfry`),
+`OPENBELFRY_ORIGIN` (discovery origin for local/mock testing), `OPENBELFRY_SESSION_PATH`,
+`OPENBELFRY_INDEX_PATH`, `OPENBELFRY_REPOS_DIR`.

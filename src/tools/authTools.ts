@@ -8,6 +8,7 @@ import {
   loadSession,
   normalizeBelfryInput,
   requireSession,
+  resolveBelfryDomain,
   sessionPath,
   setupCommand,
   type BelfrySession,
@@ -46,7 +47,7 @@ function setupGuidance(
 ): Record<string, unknown> {
   const mode: "connect" | "oauth" =
     requestedMode ?? (session?.mode === "oauth" ? "oauth" : "connect");
-  const rawDomain = requestedDomain?.trim() || session?.domain || "<domain>";
+  const rawDomain = requestedDomain?.trim() || session?.domain || resolveBelfryDomain();
   let domain = rawDomain;
   let origin = `https://${rawDomain}`;
   try {
@@ -70,7 +71,7 @@ function setupGuidance(
   return {
     authenticated: false,
     reason,
-    domain: rawDomain === "<domain>" ? null : domain,
+    domain,
     mode,
     command,
     authorizeUrl,
@@ -79,6 +80,7 @@ function setupGuidance(
     instructions: [
       `Run in a terminal: ${command}`,
       "The setup command opens a browser. If this browser is already signed in to Belfry it completes silently (prompt=none); otherwise the browser is redirected straight to Belfry's interactive sign-in page.",
+      "Use --belfry <domain> only as an optional override for a self-hosted or local belfry (the default is valleyofthecommons.com, or OPENBELFRY_DOMAIN).",
       "Do not call authenticated tools until setup finishes; they fail closed while unauthenticated.",
       `If this is a new app, an admin may need to approve it at ${approvalUrl}.`,
     ],
@@ -103,12 +105,12 @@ export function registerAuthTools(server: McpServer): void {
     {
       title: "Connect to Belfry",
       description:
-        "Check whether this MCP server already has a valid Belfry session. If authenticated, returns domain/pubkey/npub/mode/expiresAt. Otherwise returns structured, non-blocking setup instructions with the exact `openbelfry-mcp setup --belfry <domain>` command and Belfry authorize endpoint URL.",
+        "Check whether this MCP server already has a valid Belfry session. If authenticated, returns domain/pubkey/npub/mode/expiresAt. Otherwise returns structured, non-blocking setup instructions with the exact `openbelfry-mcp setup` command and Belfry authorize endpoint URL.",
       inputSchema: z.object({
         domain: z
           .string()
           .optional()
-          .describe("Belfry domain (or https:// URL) to sign in to, e.g. example.org."),
+          .describe("Optional Belfry domain (or https:// URL) to sign in to (default: valleyofthecommons.com, or OPENBELFRY_DOMAIN)."),
         mode: z
           .enum(["connect", "oauth"])
           .optional()
@@ -161,7 +163,7 @@ export function registerAuthTools(server: McpServer): void {
     {
       title: "Who am I on Belfry",
       description:
-        "Authenticated Belfry member: domain, pubkey, npub, auth mode, NIP-05/profile info, membership and active pass status. Fails closed when not signed in or expired; run `openbelfry-mcp setup --belfry <domain>` to sign in.",
+        "Authenticated Belfry member: domain, pubkey, npub, auth mode, NIP-05/profile info, membership and active pass status. Fails closed when not signed in or expired; run `openbelfry-mcp setup` to sign in.",
       annotations: { readOnlyHint: true },
     },
     async () => {
@@ -180,7 +182,7 @@ export function registerAuthTools(server: McpServer): void {
     {
       title: "Check Belfry pass status",
       description:
-        "Check whether a pubkey holds an active Belfry pass (defaults to the authenticated user's pubkey). Queries /api/v1/me for self and /api/v1/whois (guardrail owners fallback) for other keys. Fails closed when not signed in or expired; run `openbelfry-mcp setup --belfry <domain>` to sign in.",
+        "Check whether a pubkey holds an active Belfry pass (defaults to the authenticated user's pubkey). Queries /api/v1/me for self and /api/v1/whois (guardrail owners fallback) for other keys. Fails closed when not signed in or expired; run `openbelfry-mcp setup` to sign in.",
       inputSchema: z.object({
         pubkey: z
           .string()
@@ -206,7 +208,7 @@ export function registerAuthTools(server: McpServer): void {
     {
       title: "Export Belfry data as CSV",
       description:
-        "Export the authenticated user's accessible Belfry data as valid RFC 4180 CSV (header row, CRLF, quoted/escaped fields). Datasets: profile, passes, sessions, summary. Fails closed when not signed in or expired; run `openbelfry-mcp setup --belfry <domain>` to sign in.",
+        "Export the authenticated user's accessible Belfry data as valid RFC 4180 CSV (header row, CRLF, quoted/escaped fields). Datasets: profile, passes, sessions, summary. Fails closed when not signed in or expired; run `openbelfry-mcp setup` to sign in.",
       inputSchema: z.object({
         dataset: z
           .enum(["profile", "passes", "sessions", "summary"])

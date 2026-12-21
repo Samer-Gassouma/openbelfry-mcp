@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createHash } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, statSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
@@ -234,6 +234,25 @@ async function startMockBelfry(scenario: Scenario): Promise<MockBelfry> {
   };
 }
 
+/** Ask the OS for a currently free TCP port (never assume 43123 is free in tests). */
+async function getFreePort(): Promise<number> {
+  const probe = createServer();
+  await new Promise<void>((resolve, reject) => {
+    probe.once("error", reject);
+    probe.listen(0, "127.0.0.1", () => {
+      probe.off("error", reject);
+      resolve();
+    });
+  });
+  const address = probe.address();
+  const port = typeof address === "object" && address !== null ? address.port : 0;
+  await new Promise<void>((resolve) => {
+    probe.close(() => resolve());
+    probe.closeAllConnections?.();
+  });
+  return port;
+}
+
 function captureFlow(options: BrowserAuthFlowOptions): {
   urlPromise: Promise<string>;
   outcome: Promise<
@@ -285,13 +304,77 @@ afterEach(async () => {
 });
 
 describe("browser auth flow (real mock Belfry HTTP server)", () => {
-  it("already logged in: prompt=none completes silently, exchanges PKCE, saves 0600 session and serves npub HTML", async () => {
-    const mock = await startMockBelfry("loggedIn");
+  it("default flow: opens normal /connect/authorize with no prompt=none, exchanges PKCE, saves 0600 session and serves npub HTML", async () => {
+    const mock = await startMockBelfry("notLoggedIn");
     activeMocks.push(mock);
+    const port = await getFreePort();
     const { urlPromise, outcome } = captureFlow({
       domain: "belfry.test",
       belfryOrigin: mock.url,
       mode: "connect",
+      port,
+    });
+    const initialUrl = new URL(await urlPromise);
+    expect(initialUrl.toString()).toContain(`${mock.url}/connect/authorize`);
+    expect(initialUrl.searchParams.get("prompt")).toBeNull();
+    expect(initialUrl.searchParams.get("code_challenge_method")).toBe("S256");
+    expect(initialUrl.searchParams.get("code_challenge")).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    const state = initialUrl.searchParams.get("state");
+    expect(state).toBeTruthy();
+    expect(initialUrl.searchParams.get("redirect_uri")).toBe(
+      `http://127.0.0.1:${port}/callback`,
+    );
+
+    const authorizeRes = await fetch(initialUrl, { redirect: "manual" });
+    expect(authorizeRes.status).toBe(302);
+    const callbackUrl = authorizeRes.headers.get("location");
+    expect(callbackUrl).toBeTruthy();
+    expect(callbackUrl).toContain("/callback?code=interactive-code-");
+    expect(new URL(callbackUrl!).searchParams.get("state")).toBe(state);
+
+    const callbackRes = await fetch(callbackUrl!, { redirect: "manual" });
+    expect(callbackRes.status).toBe(200);
+    const html = await callbackRes.text();
+    expect(html).toContain(`Signed in to OpenBelfry as ${NPUB}`);
+    expect(html).toContain("you can close this tab");
+
+    const out = await outcome;
+    expect(out.ok).toBe(true);
+    if (!out.ok) throw out.error;
+    expect(out.result.flow).toBe("interactive");
+    expect(out.result.redirectUri).toBe(`http://127.0.0.1:${port}/callback`);
+
+    expect(mock.authorizeRequests).toHaveLength(1);
+    expect(mock.authorizeRequests[0]!.params.prompt).toBeUndefined();
+    expect(mock.tokenRequests).toHaveLength(1);
+    expect(b64urlSha256(String(mock.tokenRequests[0]!.code_verifier))).toBe(
+      initialUrl.searchParams.get("code_challenge"),
+    );
+
+    const session = savedSession();
+    expect(session.exists()).toBe(true);
+    expect(session.mode()).toBe(0o600);
+    const saved = session.json();
+    expect(saved.domain).toBe("belfry.test");
+    expect(saved.mode).toBe("connect");
+    expect(saved.pubkey).toBe(PUBKEY);
+    expect(saved.npub).toBe(NPUB);
+    expect(String(saved.bunkerUrl)).toContain("bunker://");
+    expect(saved.authorizeUrl).toBe(`${mock.url}/connect/authorize`);
+    expect(saved.tokenUrl).toBe(`${mock.url}/connect/token`);
+    expect(saved.belfryOrigin).toBe(mock.url);
+  });
+
+  it("--silent: prompt=none immediate code completes silently, exchanges PKCE, saves 0600 session and serves npub HTML", async () => {
+    const mock = await startMockBelfry("loggedIn");
+    activeMocks.push(mock);
+    const port = await getFreePort();
+    const { urlPromise, outcome } = captureFlow({
+      domain: "belfry.test",
+      belfryOrigin: mock.url,
+      mode: "connect",
+      port,
+      silent: true,
     });
     const initialUrl = new URL(await urlPromise);
     expect(initialUrl.toString()).toContain(`${mock.url}/connect/authorize`);
@@ -300,8 +383,8 @@ describe("browser auth flow (real mock Belfry HTTP server)", () => {
     expect(initialUrl.searchParams.get("code_challenge")).toMatch(/^[A-Za-z0-9_-]{43}$/);
     const state = initialUrl.searchParams.get("state");
     expect(state).toBeTruthy();
-    expect(initialUrl.searchParams.get("redirect_uri")).toMatch(
-      /^http:\/\/127\.0\.0\.1:\d+\/callback$/,
+    expect(initialUrl.searchParams.get("redirect_uri")).toBe(
+      `http://127.0.0.1:${port}/callback`,
     );
 
     const authorizeRes = await fetch(initialUrl, { redirect: "manual" });
@@ -345,13 +428,16 @@ describe("browser auth flow (real mock Belfry HTTP server)", () => {
     expect(saved.belfryOrigin).toBe(mock.url);
   });
 
-  it("not logged in: login_required triggers automatic 302 to interactive authorize with fresh PKCE + state", async () => {
+  it("--silent: login_required triggers automatic 302 to interactive authorize with fresh PKCE + state", async () => {
     const mock = await startMockBelfry("notLoggedIn");
     activeMocks.push(mock);
+    const port = await getFreePort();
     const { urlPromise, outcome } = captureFlow({
       domain: "belfry.test",
       belfryOrigin: mock.url,
       mode: "connect",
+      port,
+      silent: true,
     });
     const initialUrl = new URL(await urlPromise);
     expect(initialUrl.searchParams.get("prompt")).toBe("none");
@@ -435,6 +521,8 @@ describe("browser auth flow (real mock Belfry HTTP server)", () => {
     const { urlPromise, outcome } = captureFlow({
       domain: "belfry.test",
       belfryOrigin: mock.url,
+      port: await getFreePort(),
+      silent: true,
     });
     const initialUrl = await urlPromise;
     const authorizeRes = await fetch(initialUrl, { redirect: "manual" });
@@ -465,6 +553,8 @@ describe("browser auth flow (real mock Belfry HTTP server)", () => {
     const { urlPromise, outcome } = captureFlow({
       domain: "belfry.test",
       belfryOrigin: mock.url,
+      port: await getFreePort(),
+      silent: true,
     });
     const initialUrl = await urlPromise;
     const authorizeRes = await fetch(initialUrl, { redirect: "manual" });
@@ -491,13 +581,14 @@ describe("browser auth flow (real mock Belfry HTTP server)", () => {
     expect(savedSession().exists()).toBe(false);
   });
 
-  it("--interactive skips prompt=none on the initial authorize URL", async () => {
+  it("--interactive alias keeps the default flow (no prompt=none on the initial authorize URL)", async () => {
     const mock = await startMockBelfry("notLoggedIn");
     activeMocks.push(mock);
     const { urlPromise, outcome } = captureFlow({
       domain: "belfry.test",
       belfryOrigin: mock.url,
       discoveryUrl: `${mock.url}/.well-known/belfry.json`,
+      port: await getFreePort(),
       interactive: true,
     });
     const initialUrl = new URL(await urlPromise);
@@ -532,6 +623,8 @@ describe("browser auth flow (real mock Belfry HTTP server)", () => {
     const { urlPromise, outcome } = captureFlow({
       domain: "belfry.test",
       belfryOrigin: mock.url,
+      port: await getFreePort(),
+      silent: true,
     });
     const initialUrl = await urlPromise;
     const authorizeRes = await fetch(initialUrl, { redirect: "manual" });
@@ -565,12 +658,109 @@ describe("browser auth flow (real mock Belfry HTTP server)", () => {
     expect(savedSession().exists()).toBe(false);
   });
 
+  it("binds a requested deterministic callback port and prints the redirect_uri + one-time approval note", async () => {
+    const mock = await startMockBelfry("notLoggedIn");
+    activeMocks.push(mock);
+    const port = await getFreePort();
+    const statuses: string[] = [];
+    const { urlPromise, outcome } = captureFlow({
+      domain: "belfry.test",
+      belfryOrigin: mock.url,
+      port,
+      onStatus: (message) => statuses.push(message),
+    });
+    const initialUrl = new URL(await urlPromise);
+    expect(initialUrl.searchParams.get("redirect_uri")).toBe(
+      `http://127.0.0.1:${port}/callback`,
+    );
+
+    const authorizeRes = await fetch(initialUrl, { redirect: "manual" });
+    expect(authorizeRes.status).toBe(302);
+    const callbackRes = await fetch(authorizeRes.headers.get("location")!, {
+      redirect: "manual",
+    });
+    expect(callbackRes.status).toBe(200);
+    const out = await outcome;
+    expect(out.ok).toBe(true);
+    if (!out.ok) throw out.error;
+    expect(out.result.redirectUri).toBe(`http://127.0.0.1:${port}/callback`);
+
+    const output = statuses.join("\n");
+    expect(output).toContain(`http://127.0.0.1:${port}/callback`);
+    expect(output).toContain("approved once");
+    expect(output).toContain("https://belfry.belfry.test/apps");
+  });
+
+  it("busy requested port falls back cleanly to an ephemeral port and logs the bound port + approval note to stderr", async () => {
+    const mock = await startMockBelfry("notLoggedIn");
+    activeMocks.push(mock);
+    // Occupy a port so the flow hits EADDRINUSE.
+    const blocker = createServer();
+    await new Promise<void>((resolve, reject) => {
+      blocker.once("error", reject);
+      blocker.listen(0, "127.0.0.1", () => {
+        blocker.off("error", reject);
+        resolve();
+      });
+    });
+    const blockerAddress = blocker.address();
+    const busyPort =
+      typeof blockerAddress === "object" && blockerAddress !== null ? blockerAddress.port : 0;
+    expect(busyPort).toBeGreaterThan(0);
+
+    const errors: string[] = [];
+    const errorSpy = vi.spyOn(console, "error").mockImplementation((...args: unknown[]) => {
+      errors.push(args.map((a) => String(a)).join(" "));
+    });
+    try {
+      const { urlPromise, outcome } = captureFlow({
+        domain: "belfry.test",
+        belfryOrigin: mock.url,
+        port: busyPort,
+      });
+      const initialUrl = new URL(await urlPromise);
+      const redirectUri = initialUrl.searchParams.get("redirect_uri")!;
+      const boundUrl = new URL(redirectUri);
+      const boundPort = Number(boundUrl.port);
+      expect(boundUrl.hostname).toBe("127.0.0.1");
+      expect(boundUrl.pathname).toBe("/callback");
+      expect(boundPort).toBeGreaterThan(0);
+      expect(boundPort).not.toBe(busyPort);
+
+      const authorizeRes = await fetch(initialUrl, { redirect: "manual" });
+      expect(authorizeRes.status).toBe(302);
+      const callbackRes = await fetch(authorizeRes.headers.get("location")!, {
+        redirect: "manual",
+      });
+      expect(callbackRes.status).toBe(200);
+      const out = await outcome;
+      expect(out.ok).toBe(true);
+      if (!out.ok) throw out.error;
+      expect(out.result.redirectUri).toBe(redirectUri);
+      expect(savedSession().mode()).toBe(0o600);
+
+      const stderr = errors.join("\n");
+      expect(stderr).toContain(`Callback port ${busyPort} is already in use`);
+      expect(stderr).toContain(`bound ephemeral port ${boundPort}`);
+      expect(stderr).toContain(redirectUri);
+      expect(stderr).toContain("one-time approval");
+      expect(stderr).toContain("https://belfry.belfry.test/apps");
+    } finally {
+      errorSpy.mockRestore();
+      await new Promise<void>((resolve) => {
+        blocker.close(() => resolve());
+        blocker.closeAllConnections?.();
+      });
+    }
+  });
+
   it("times out cleanly with a helpful error and closes the callback server", async () => {
     const mock = await startMockBelfry("notLoggedIn");
     activeMocks.push(mock);
     const { outcome } = captureFlow({
       domain: "belfry.test",
       belfryOrigin: mock.url,
+      port: await getFreePort(),
       timeoutMs: 150,
       onAuthorizeUrl: () => undefined,
     });

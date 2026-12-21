@@ -4,13 +4,21 @@
  *
  * Grounded in OpenBelfry's connect.py:
  * - Discovery: GET https://<domain>/.well-known/belfry.json (sign_in.connect fields).
- * - Authorize with `prompt=none` first (silent reuse of an existing Belfry browser session).
- *   If the browser is not signed in, connect.py redirects the callback with
+ * - Default: open the normal /connect/authorize page WITHOUT `prompt=none`. connect.py already
+ *   handles an existing browser session (known_member) or asks the user to sign in, and shows
+ *   the approval/request UI for unapproved redirect URIs. (Using `prompt=none` returns HTTP 403
+ *   when the app/redirect_uri has not been approved yet.)
+ * - Opt-in `silent`: authorize with `prompt=none` first (silent reuse of an existing Belfry
+ *   browser session). If the browser is not signed in, connect.py redirects the callback with
  *   `error=login_required&state=...`; we then immediately 302 the browser to the same
  *   authorize endpoint WITHOUT `prompt=none` and with a fresh PKCE pair + state.
  * - Callback: validate state strictly (constant time) before anything else; exchange the
  *   code + verifier at /connect/token (or /api/oauth/token); save the 0600 session file;
  *   serve a self-contained HTML confirmation page.
+ * - Callback server: deterministic port 43123 by default (redirect_uri
+ *   http://127.0.0.1:43123/callback, approved once at https://belfry.<domain>/apps), overridable
+ *   with `port`. If the default/requested port is busy (EADDRINUSE), fall back to an ephemeral
+ *   port and log the bound redirect_uri + approval note to stderr.
  */
 import { spawn } from "node:child_process";
 import { timingSafeEqual } from "node:crypto";
@@ -73,11 +81,13 @@ export interface BrowserAuthFlowOptions {
   /** connect = belfry.<domain>/connect/* (default); oauth = apps.<domain>/api/oauth/*. */
   mode?: BrowserAuthMode;
   clientId?: string;
-  /** Local callback port (default 0 = ephemeral). */
+  /** Local callback port (default 43123; 0 = ephemeral). */
   port?: number;
   /** Overall timeout in ms (default 180000). */
   timeoutMs?: number;
-  /** Skip prompt=none and go straight to the interactive sign-in page. */
+  /** Opt-in silent flow: try `prompt=none` first, then 302 to interactive on login_required. */
+  silent?: boolean;
+  /** Accepted for backwards compatibility; the default flow is already interactive. */
   interactive?: boolean;
   /** Do not open a browser; print the authorize URL instead. */
   noBrowser?: boolean;
@@ -492,7 +502,8 @@ export async function runBrowserAuthFlow(
   if (mode !== "connect" && mode !== "oauth") {
     throw new Error('--mode must be "connect" or "oauth"');
   }
-  const requestedPort = options.port ?? 0;
+  const DEFAULT_CALLBACK_PORT = 43123;
+  const requestedPort = options.port ?? DEFAULT_CALLBACK_PORT;
   if (!Number.isInteger(requestedPort) || requestedPort < 0 || requestedPort > 65535) {
     throw new Error("--port must be a valid TCP port (0 = ephemeral)");
   }
@@ -513,6 +524,8 @@ export async function runBrowserAuthFlow(
     : `https://belfry.${domain}/apps`;
 
   // Two independent PKCE/state pairs: silent (prompt=none) and interactive fallback.
+  // Default is the normal /connect/authorize page (interactive); --silent opts into prompt=none.
+  const silentFirst = Boolean(options.silent);
   const silentVerifier = generateCodeVerifier();
   const silentChallenge = generateCodeChallenge(silentVerifier);
   const silentState = generateState();
@@ -523,10 +536,10 @@ export async function runBrowserAuthFlow(
   let redirectUri = "";
   let silentAuthorizeUrl = "";
   let interactiveAuthorizeUrl = "";
-  let phase: "silent" | "interactive" = options.interactive ? "interactive" : "silent";
-  let expectedState = options.interactive ? interactiveState : silentState;
-  let activeVerifier = options.interactive ? interactiveVerifier : silentVerifier;
-  let successFlow: "silent" | "interactive" = options.interactive ? "interactive" : "silent";
+  let phase: "silent" | "interactive" = silentFirst ? "silent" : "interactive";
+  let expectedState = silentFirst ? silentState : interactiveState;
+  let activeVerifier = silentFirst ? silentVerifier : interactiveVerifier;
+  let successFlow: "silent" | "interactive" = silentFirst ? "silent" : "interactive";
 
   let settled = false;
   let resolveOutcome!: (result: BrowserAuthFlowResult) => void;
@@ -706,17 +719,49 @@ export async function runBrowserAuthFlow(
     })();
   });
 
-  await new Promise<void>((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(requestedPort, "127.0.0.1", () => {
-      server.off("error", reject);
-      resolve();
+  const listenOn = (port: number): Promise<void> =>
+    new Promise<void>((resolve, reject) => {
+      const onError = (error: Error) => {
+        server.off("listening", onListening);
+        reject(error);
+      };
+      const onListening = () => {
+        server.off("error", onError);
+        resolve();
+      };
+      server.once("error", onError);
+      server.once("listening", onListening);
+      server.listen(port, "127.0.0.1");
     });
-  });
+
+  let portFallback = false;
+  try {
+    await listenOn(requestedPort);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (requestedPort !== 0 && code === "EADDRINUSE") {
+      portFallback = true;
+      await listenOn(0);
+    } else {
+      throw error;
+    }
+  }
   const address = server.address();
   const actualPort =
     typeof address === "object" && address !== null ? address.port : requestedPort;
   redirectUri = `http://127.0.0.1:${actualPort}/callback`;
+  if (portFallback) {
+    console.error(
+      `Callback port ${requestedPort} is already in use; bound ephemeral port ${actualPort} instead.`,
+    );
+    console.error(
+      `Fallback redirect_uri ${redirectUri} needs its own one-time approval at ${approvalUrl}.`,
+    );
+  }
+  options.onStatus?.(
+    `Callback redirect_uri: ${redirectUri}\n` +
+      `This redirect_uri must be approved once at ${approvalUrl} (Apps) before signing in.`,
+  );
 
   silentAuthorizeUrl = buildAuthorizeUrl(endpoints.authorizeUrl, {
     clientId,
@@ -752,7 +797,7 @@ export async function runBrowserAuthFlow(
     options.onStatus?.(
       phase === "silent"
         ? `Checking for an existing ${domain} browser session (prompt=none)…`
-        : `Opening interactive ${domain} sign-in (${mode}) with PKCE S256…`,
+        : `Opening ${domain} sign-in page (${mode}) with PKCE S256 (no prompt=none)…`,
     );
     if (phase === "silent") options.onStatus?.(`Silent authorize URL:\n${silentAuthorizeUrl}`);
     if (options.noBrowser && !options.onAuthorizeUrl) {

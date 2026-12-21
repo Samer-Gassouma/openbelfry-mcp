@@ -4,8 +4,8 @@
  *
  *   openbelfry-mcp [serve] [--http] [--port 3456]   MCP server (stdio default, Streamable HTTP optional)
  *   openbelfry-mcp setup --belfry <domain> [--mode connect|oauth] [--client claude|cursor|codex|opencode|all|none]
- *                         [--write-config] [--interactive] [--no-browser] [--port <n>] [--timeout <sec>]
- *   openbelfry-mcp login --belfry <domain> [--mode connect|oauth] [--interactive] [--no-browser]
+ *                         [--write-config] [--silent] [--no-browser] [--port <n>] [--timeout <sec>]
+ *   openbelfry-mcp login --belfry <domain> [--mode connect|oauth] [--silent] [--no-browser]
  *                         [--token T] [--pubkey HEX] [--bunker-url URL] [--nip98-secret HEX]
  *   openbelfry-mcp logout
  *   openbelfry-mcp status
@@ -46,25 +46,32 @@ Usage:
       http://127.0.0.1:<port>/mcp (default port 3456).
 
   openbelfry-mcp setup --belfry <domain> [options]
-      One-command browser sign-in + MCP client setup. Uses prompt=none first to reuse an
-      existing Belfry browser session; if you are not signed in, the browser is redirected
-      straight to Belfry's interactive sign-in page (no terminal interaction needed).
+      One-command browser sign-in + MCP client setup. Opens Belfry's normal sign-in page
+      (/connect/authorize, no prompt=none), which reuses an existing browser session or asks
+      you to sign in and shows the app approval UI. The callback redirect_uri
+      (http://127.0.0.1:<port>/callback, default port 43123) must be approved once at
+      https://belfry.<domain>/apps. If port 43123 is busy, an ephemeral port is used and
+      logged to stderr.
       Options:
         --belfry <domain>      Belfry domain (or full https:// URL for local testing) [required]
         --mode connect|oauth   connect = belfry.<domain>/connect/* (default);
                                oauth = apps.<domain>/api/oauth/* (Bearer + refresh)
         --client <name>        claude | cursor | codex | opencode | all | none (default: all)
         --write-config         Write client config files instead of only printing snippets
-        --interactive          Skip prompt=none and go straight to interactive sign-in
+        --silent               Try prompt=none first (existing browser session only); on
+                               login_required, 302 to the normal sign-in page
+        --interactive          Accepted as an alias for the default flow (no-op)
         --no-browser           Do not launch a browser; print the authorize URL instead
-        --port <n>             Local callback server port (default: ephemeral)
+        --port <n>             Local callback server port (default: 43123; 0 = ephemeral)
         --timeout <sec>        Overall sign-in timeout in seconds (default: 180)
         --client-id <id>       OAuth client_id (default: openbelfry-mcp)
         --nip05 <name@domain>  Optional NIP-05 address to record in the session
 
   openbelfry-mcp login --belfry <domain> [options]
-      Same browser sign-in flow as setup (without MCP client config output). Also supports
-      headless flags:
+      Same browser sign-in flow as setup (normal /connect/authorize page by default; --silent
+      opts into prompt=none; default callback port 43123; redirect_uri approved once at
+      https://belfry.<domain>/apps) without MCP client config output. Also supports headless
+      flags:
         --token <token>        OAuth access token (or any bearer token)
         --pubkey <hex>         64-hex Nostr pubkey
         --bunker-url <url>     NIP-46 bunker:// URL
@@ -86,8 +93,8 @@ Environment:
   OPENBELFRY_REPOS_DIR      Default repos directory for build-index
 `;
 
-function parsePortArg(value: unknown): number {
-  if (value === undefined) return 0;
+function parsePortArg(value: unknown): number | undefined {
+  if (value === undefined) return undefined;
   const port = Number.parseInt(String(value), 10);
   if (!Number.isFinite(port) || port < 0 || port > 65535) {
     throw new Error("--port must be a valid TCP port (0 = ephemeral)");
@@ -139,6 +146,7 @@ async function runCliBrowserAuth(
     clientId,
     port,
     timeoutMs,
+    silent: Boolean(values.silent),
     interactive: Boolean(values.interactive),
     noBrowser,
     nip05,
@@ -540,6 +548,7 @@ async function main(): Promise<void> {
       "client-id": { type: "string" },
       client: { type: "string" },
       "write-config": { type: "boolean" },
+      silent: { type: "boolean" },
       interactive: { type: "boolean" },
       "no-browser": { type: "boolean" },
       timeout: { type: "string" },

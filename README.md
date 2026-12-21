@@ -14,25 +14,31 @@ openbelfry-mcp setup --belfry example.org
 
 1. Discovers `GET https://<domain>/.well-known/belfry.json` (endpoints under `sign_in.connect`,
    API base, console/apps origins).
-2. Starts an ephemeral local callback server on `127.0.0.1`
-   (`http://127.0.0.1:<port>/callback`) with PKCE S256 (`code_verifier`, `code_challenge`) and a
-   random `state`.
-3. Opens the browser at Belfry's authorize endpoint with **`prompt=none` first**:
-   - **Already signed in to Belfry in this browser:** Belfry immediately redirects back to
-     `/callback?code=...&state=...`. The CLI validates `state` strictly, exchanges the code +
-     verifier at `/connect/token` (or `/api/oauth/token`), saves the session to
-     `~/.config/openbelfry-mcp/session.json` with `0600` permissions, and serves a
-     self-contained HTML page: `Signed in to OpenBelfry as <npub> — you can close this tab.`
-   - **Not signed in yet (`error=login_required`):** the CLI validates the callback `state`,
-     generates a fresh PKCE pair + fresh `state`, and immediately answers with
-     `302 Found` to the interactive authorize URL **without** `prompt=none`. The browser lands
-     directly on Belfry's Sign-In page (email code, passkey, or one-tap) with no terminal
-     interaction. The interactive callback is then validated, exchanged, saved, and confirmed
-     with the same HTML page.
+2. Starts a local callback server on `127.0.0.1` at the fixed default port **43123**
+   (`http://127.0.0.1:43123/callback`, override with `--port <n>` or `0` for ephemeral) with
+   PKCE S256 (`code_verifier`, `code_challenge`) and a random `state`. The printed `redirect_uri`
+   must be **approved once** at `https://belfry.<domain>/apps`. If the requested port is busy
+   (`EADDRINUSE`), the CLI falls back to an ephemeral port and logs the bound port + a note to
+   stderr that the fallback redirect URI needs its own approval.
+3. Opens the browser at Belfry's **normal** authorize page (`/connect/authorize` **without**
+   `prompt=none`):
+   - **Already signed in to Belfry in this browser:** Belfry's page reuses the existing browser
+     session (`known_member`) and redirects back to `/callback?code=...&state=...`. The CLI
+     validates `state` strictly, exchanges the code + verifier at `/connect/token` (or
+     `/api/oauth/token`), saves the session to `~/.config/openbelfry-mcp/session.json` with
+     `0600` permissions, and serves a self-contained HTML page:
+     `Signed in to OpenBelfry as <npub> — you can close this tab.`
+   - **Not signed in yet:** Belfry's normal sign-in page (email code, passkey, or one-tap) is
+     shown, and for an unapproved app/redirect URI it shows the approval/request UI. This avoids
+     the HTTP 403 that `prompt=none` returns when the app (`redirect_uri`) is not approved yet.
+   - **Opt-in `--silent`:** instead tries `prompt=none` first. If the browser is not signed in,
+     Belfry redirects the callback with `error=login_required`; the CLI validates `state`,
+     generates a fresh PKCE pair + fresh `state`, and immediately answers with `302 Found` to
+     the same authorize URL **without** `prompt=none`, landing on the normal sign-in page.
    - **Other errors / unapproved app / timeout:** a clear HTML error page is served and the CLI
-     exits non-zero with the direct interactive sign-in URL and a note that new apps may need
-     admin approval at `https://belfry.<domain>/apps`. State mismatches always return HTTP 400
-     (CSRF protection) and never save a session.
+     exits non-zero with the direct sign-in URL and a note that the app/redirect URI must be
+     approved at `https://belfry.<domain>/apps`. State mismatches always return HTTP 400 (CSRF
+     protection) and never save a session.
 4. Prints ready-to-paste MCP client config for Claude Code, Cursor, Codex and OpenCode (or
    writes it with `--write-config`).
 
@@ -41,7 +47,7 @@ openbelfry-mcp setup --belfry example.org
 ```
 openbelfry-mcp setup --belfry <domain> [--mode connect|oauth]
   [--client claude|cursor|codex|opencode|all|none] [--write-config]
-  [--interactive] [--no-browser] [--port <n>] [--timeout <sec>]
+  [--silent] [--no-browser] [--port <n>] [--timeout <sec>]
 ```
 
 | Option | Meaning |
@@ -50,9 +56,10 @@ openbelfry-mcp setup --belfry <domain> [--mode connect|oauth]
 | `--mode connect\|oauth` | `connect` (default) uses `belfry.<domain>/connect/{authorize,token}` and saves a `bunkerUrl`; `oauth` uses `apps.<domain>/api/oauth/*` and saves Bearer `accessToken` + `refreshToken`. |
 | `--client <name>` | `claude`, `cursor`, `codex`, `opencode`, `all` (default), or `none`. |
 | `--write-config` | Write config files instead of only printing snippets: Claude `.mcp.json`, Cursor `.cursor/mcp.json`, Codex `~/.codex/config.toml`, OpenCode `opencode.json`. |
-| `--interactive` | Skip `prompt=none` and go straight to Belfry's interactive sign-in page. |
+| `--silent` | Opt-in: try `prompt=none` first; on `login_required`, 302 to the normal `/connect/authorize` page with fresh PKCE + state. |
+| `--interactive` | Accepted as an alias for the default flow (no-op). |
 | `--no-browser` | Do not launch a browser; print the authorize URL instead. |
-| `--port <n>` | Local callback port (default `0` = ephemeral). |
+| `--port <n>` | Local callback port (default `43123`; `0` = ephemeral). If busy, falls back to an ephemeral port and logs the bound port + approval note to stderr. |
 | `--timeout <sec>` | Overall sign-in timeout in seconds (default `180`). |
 
 Other flags: `--client-id <id>` (default `openbelfry-mcp`) and `--nip05 <name@domain>`.
@@ -60,8 +67,10 @@ Other flags: `--client-id <id>` (default `openbelfry-mcp`) and `--nip05 <name@do
 ### `login` (same flow, plus headless flags)
 
 `openbelfry-mcp login --belfry <domain>` uses the exact same `runBrowserAuthFlow` as `setup`
-(same silent `prompt=none` first, automatic redirect to interactive sign-in on
-`login_required`, state validation, 0600 session save) and also keeps headless flags:
+(normal `/connect/authorize` page without `prompt=none` by default, opt-in `--silent` with
+`login_required` → 302 fallback, default callback port `43123`, `redirect_uri` approved once at
+`https://belfry.<domain>/apps`, state validation, 0600 session save) and also keeps headless
+flags:
 
 ```bash
 # Browser sign-in (same flow as setup)

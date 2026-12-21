@@ -144,3 +144,54 @@ Final verification: `npm run typecheck && npm run build && npm test`
 CLI smoke test (`setup --no-browser --client claude` against a local mock Belfry) also passed:
 `prompt=none` silent reuse, session saved in `connect` mode with bunker URL, config printed.
 No git init/commit performed.
+
+### 7. Browser auth default flow fix: normal `/connect/authorize`, fixed callback port 43123, opt-in `--silent`
+- **Why**: `belfry_onboarding/connect.py` (`/connect/authorize`) returns HTTP 403 for
+  `prompt=none` when the app (`redirect_uri`) is not approved yet. The normal authorize page
+  (no `prompt`) already handles an existing browser session (`known_member`) or asks to sign in,
+  and shows the approval/request UI for unapproved apps.
+- **`src/auth/browserFlow.ts`**:
+  - Default flow now opens `/connect/authorize` **without** `prompt=none` (no silent leg).
+  - New opt-in `silent?: boolean` option (`--silent`): sends `prompt=none` first and keeps the
+    `error=login_required` → 302 to the interactive authorize URL (fresh PKCE + state) fallback.
+  - `interactive?: boolean` remains accepted as a no-op alias for the default flow.
+  - Default callback port is now **43123** (`http://127.0.0.1:43123/callback`), overridable
+    with `port` / `--port <n>` (`0` = ephemeral).
+  - On `EADDRINUSE` for a non-ephemeral requested port, retries on an ephemeral port and logs to
+    stderr: the port that was already in use, the bound ephemeral port, the fallback
+    `redirect_uri`, and that it needs its own one-time approval at `https://belfry.<domain>/apps`.
+  - Prints the callback `redirect_uri` and the one-time approval note
+    (`https://belfry.<domain>/apps`) via `onStatus`.
+- **`src/cli.ts`**:
+  - Added `--silent` flag; kept `--interactive` accepted as a no-op alias.
+  - `--port` now defaults to `43123` (was ephemeral); setup/login help updated to describe the
+    normal authorize flow, fixed default port, ephemeral fallback logging, `--silent`, and
+    one-time approval at `https://belfry.<domain>/apps`.
+- **Tests (`tests/setup-flow.test.ts`, now 10 tests)**:
+  - Default flow sends no `prompt=none` and completes through the normal authorize path.
+  - `--silent` immediate code flow and `--silent` `login_required` → 302 interactive fallback
+    (both retained); state-mismatch CSRF tests retained.
+  - Requested deterministic port binds and appears in `redirect_uri`; status output includes the
+    `redirect_uri` + one-time approval note.
+  - Busy requested port falls back cleanly to an ephemeral port, completes, and logs the bound
+    port + approval note to stderr.
+  - All tests use explicit OS-allocated free ports and never assume 43123 is free.
+- **Docs**: `README.md` updated (default `/connect/authorize` flow, default port `43123`,
+  ephemeral fallback, `--silent`, `--interactive` alias, one-time approval at
+  `belfry.<domain>/apps`); this log updated.
+
+Final verification: `npm run typecheck && npm run build && npm test`
+
+```
+ ✓ tests/csv.test.ts (6 tests)
+ ✓ tests/bm25.test.ts (8 tests)
+ ✓ tests/auth.test.ts (16 tests)
+ ✓ tests/setup-flow.test.ts (10 tests)
+ ✓ tests/mcp-stdio.test.ts (7 tests)
+
+ Test Files  5 passed (5)
+      Tests  47 passed (47)
+   Duration  ~3.5s
+```
+
+No git commit performed.

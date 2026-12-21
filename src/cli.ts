@@ -3,30 +3,37 @@
  * openbelfry-mcp CLI
  *
  *   openbelfry-mcp [serve] [--http] [--port 3456]   MCP server (stdio default, Streamable HTTP optional)
- *   openbelfry-mcp login --belfry <domain> [--mode connect|oauth] [--client-id ...] [--port ...]
+ *   openbelfry-mcp setup --belfry <domain> [--mode connect|oauth] [--client claude|cursor|codex|opencode|all|none]
+ *                         [--write-config] [--interactive] [--no-browser] [--port <n>] [--timeout <sec>]
+ *   openbelfry-mcp login --belfry <domain> [--mode connect|oauth] [--interactive] [--no-browser]
  *                         [--token T] [--pubkey HEX] [--bunker-url URL] [--nip98-secret HEX]
  *   openbelfry-mcp logout
  *   openbelfry-mcp status
  *   openbelfry-mcp build-index [--repos-dir /home/ivan/openbelfry]
  */
-import { spawn } from "node:child_process";
-import { createServer, type Server } from "node:http";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import {
-  type AuthMode,
   type BelfrySession,
   clearSession,
-  generateCodeChallenge,
-  generateCodeVerifier,
-  generateState,
+  isExpired,
   loadSession,
   normalizeBelfryInput,
   saveSession,
   sessionPath,
-  isExpired,
-  loginCommand,
+  setupCommand,
 } from "./auth/session.js";
-import type { BelfryDiscovery } from "./auth/belfryClient.js";
+import {
+  apiBaseFrom,
+  computeAuthEndpoints,
+  fetchDiscovery,
+  runBrowserAuthFlow,
+  type BrowserAuthFlowResult,
+  type BrowserAuthMode,
+} from "./auth/browserFlow.js";
 import { buildIndex, DEFAULT_REPOS_DIR } from "./index/builder.js";
 import { startHttpServer, startStdioServer } from "./server.js";
 import { hexToNpub } from "./utils/nostr.js";
@@ -38,17 +45,26 @@ Usage:
       Start the MCP server. Default: stdio transport. --http serves Streamable HTTP at
       http://127.0.0.1:<port>/mcp (default port 3456).
 
-  openbelfry-mcp login --belfry <domain> [options]
-      Sign in with Belfry (OAuth 2.0 + PKCE S256) and save ~/.config/openbelfry-mcp/session.json.
+  openbelfry-mcp setup --belfry <domain> [options]
+      One-command browser sign-in + MCP client setup. Uses prompt=none first to reuse an
+      existing Belfry browser session; if you are not signed in, the browser is redirected
+      straight to Belfry's interactive sign-in page (no terminal interaction needed).
       Options:
         --belfry <domain>      Belfry domain (or full https:// URL for local testing) [required]
-        --mode connect|oauth   connect = belfry.<domain>/connect/token (default);
-                               oauth = apps.<domain>/api/oauth/token (Bearer + refresh)
-        --client-id <id>       OAuth client_id (default: openbelfry-mcp)
+        --mode connect|oauth   connect = belfry.<domain>/connect/* (default);
+                               oauth = apps.<domain>/api/oauth/* (Bearer + refresh)
+        --client <name>        claude | cursor | codex | opencode | all | none (default: all)
+        --write-config         Write client config files instead of only printing snippets
+        --interactive          Skip prompt=none and go straight to interactive sign-in
+        --no-browser           Do not launch a browser; print the authorize URL instead
         --port <n>             Local callback server port (default: ephemeral)
-        --no-open              Do not try to open the browser; print the authorize URL only
+        --timeout <sec>        Overall sign-in timeout in seconds (default: 180)
+        --client-id <id>       OAuth client_id (default: openbelfry-mcp)
         --nip05 <name@domain>  Optional NIP-05 address to record in the session
-        Headless (no browser):
+
+  openbelfry-mcp login --belfry <domain> [options]
+      Same browser sign-in flow as setup (without MCP client config output). Also supports
+      headless flags:
         --token <token>        OAuth access token (or any bearer token)
         --pubkey <hex>         64-hex Nostr pubkey
         --bunker-url <url>     NIP-46 bunker:// URL
@@ -70,173 +86,30 @@ Environment:
   OPENBELFRY_REPOS_DIR      Default repos directory for build-index
 `;
 
-function isLocalOrigin(origin: string): boolean {
-  return /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:|\/|$)/i.test(origin);
-}
-
-function apiBaseFrom(origin: string, domain: string, discovery: BelfryDiscovery | null): string {
-  const base = discovery?.api?.base;
-  if (typeof base === "string" && base) return base.replace(/\/+$/, "");
-  return isLocalOrigin(origin)
-    ? `${origin.replace(/\/+$/, "")}/api/v1`
-    : `https://belfry.${domain}/api/v1`;
-}
-
-interface AuthEndpoints {
-  authorizeUrl: string;
-  tokenUrl: string;
-  revokeUrl: string;
-  logoutUrl: string;
-}
-
-function computeAuthEndpoints(
-  origin: string,
-  domain: string,
-  discovery: BelfryDiscovery | null,
-  mode: "connect" | "oauth",
-): AuthEndpoints {
-  const consoleBase = (
-    (typeof discovery?.console === "string" && discovery.console) ||
-    (isLocalOrigin(origin) ? origin : `https://belfry.${domain}`)
-  ).replace(/\/+$/, "");
-  const connect = discovery?.sign_in?.connect;
-  const connectAuthorize =
-    (typeof connect?.authorize === "string" && connect.authorize) ||
-    `${consoleBase}/connect/authorize`;
-  const connectBase = connectAuthorize.replace(/\/authorize\/?$/, "");
-  const connectToken = (typeof connect?.token === "string" && connect.token) || `${connectBase}/token`;
-  const connectLogout =
-    (typeof connect?.logout === "string" && connect.logout) || `${connectBase}/logout`;
-  if (mode === "oauth") {
-    const appsOrigin = (
-      (typeof discovery?.sign_in?.keycast === "string" && discovery.sign_in.keycast) ||
-      (isLocalOrigin(origin) ? origin : `https://apps.${domain}`)
-    ).replace(/\/+$/, "");
-    return {
-      authorizeUrl: `${appsOrigin}/api/oauth/authorize`,
-      tokenUrl: `${appsOrigin}/api/oauth/token`,
-      revokeUrl: `${appsOrigin}/api/oauth/revoke`,
-      logoutUrl: `${appsOrigin}/api/auth/oidc/logout`,
-    };
+function parsePortArg(value: unknown): number {
+  if (value === undefined) return 0;
+  const port = Number.parseInt(String(value), 10);
+  if (!Number.isFinite(port) || port < 0 || port > 65535) {
+    throw new Error("--port must be a valid TCP port (0 = ephemeral)");
   }
-  return {
-    authorizeUrl: connectAuthorize,
-    tokenUrl: connectToken,
-    revokeUrl: `${connectBase}/revoke`,
-    logoutUrl: connectLogout,
-  };
+  return port;
 }
 
-async function fetchDiscovery(origin: string): Promise<BelfryDiscovery | null> {
-  try {
-    const res = await fetch(`${origin.replace(/\/+$/, "")}/.well-known/belfry.json`, {
-      headers: { Accept: "application/json" },
-    });
-    if (!res.ok) return null;
-    const data = (await res.json()) as unknown;
-    return typeof data === "object" && data !== null ? (data as BelfryDiscovery) : null;
-  } catch {
-    return null;
+function parseTimeoutMs(value: unknown): number {
+  if (value === undefined) return 180_000;
+  const seconds = Number.parseFloat(String(value));
+  if (!Number.isFinite(seconds) || seconds <= 0) {
+    throw new Error("--timeout must be a positive number of seconds");
   }
+  return Math.round(seconds * 1000);
 }
 
-function openBrowser(url: string): void {
-  const platform = process.platform;
-  let cmd: string;
-  let args: string[];
-  if (platform === "darwin") {
-    cmd = "open";
-    args = [url];
-  } else if (platform === "win32") {
-    cmd = "cmd";
-    args = ["/c", "start", "", url];
-  } else {
-    cmd = "xdg-open";
-    args = [url];
+function parseMode(value: unknown): BrowserAuthMode {
+  const modeRaw = (value as string | undefined) ?? "connect";
+  if (modeRaw !== "connect" && modeRaw !== "oauth") {
+    throw new Error('--mode must be "connect" or "oauth"');
   }
-  try {
-    const child = spawn(cmd, args, { detached: true, stdio: "ignore" });
-    child.on("error", () => undefined);
-    child.unref();
-  } catch {
-    // Headless environments: the URL was printed; continue.
-  }
-}
-
-interface CallbackHandle {
-  redirectUri: string;
-  code: Promise<string>;
-  close: () => Promise<void>;
-}
-
-async function startCallbackServer(requestedPort: number, expectedState: string): Promise<CallbackHandle> {
-  let resolveCode!: (code: string) => void;
-  let rejectCode!: (error: Error) => void;
-  let settled = false;
-  const codePromise = new Promise<string>((resolve, reject) => {
-    resolveCode = (code) => {
-      if (settled) return;
-      settled = true;
-      resolve(code);
-    };
-    rejectCode = (error) => {
-      if (settled) return;
-      settled = true;
-      reject(error);
-    };
-  });
-  const server: Server = createServer((req, res) => {
-    const url = new URL(req.url ?? "/", "http://127.0.0.1");
-    const reply = (status: number, message: string) => {
-      res.writeHead(status, { "Content-Type": "text/html; charset=utf-8" });
-      res.end(`<!doctype html><meta charset="utf-8"><title>openbelfry-mcp</title><p>${message}</p>`);
-    };
-    if (url.pathname !== "/callback") {
-      res.writeHead(404, { "Content-Type": "text/plain" });
-      res.end("Not found");
-      return;
-    }
-    const error = url.searchParams.get("error");
-    const errorDescription = url.searchParams.get("error_description");
-    if (error) {
-      reply(400, "Sign-in was cancelled or failed. You can close this tab.");
-      rejectCode(new Error(`Sign-in failed: ${error}${errorDescription ? ` (${errorDescription})` : ""}`));
-      return;
-    }
-    const code = url.searchParams.get("code");
-    const state = url.searchParams.get("state");
-    if (!code) {
-      reply(400, "Missing authorization code.");
-      rejectCode(new Error("The callback did not include an authorization code."));
-      return;
-    }
-    if (state !== expectedState) {
-      reply(400, "State mismatch.");
-      rejectCode(new Error("OAuth state mismatch; aborting."));
-      return;
-    }
-    reply(200, "Signed in to Belfry. You can close this tab and return to the terminal.");
-    resolveCode(code);
-  });
-
-  await new Promise<void>((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(requestedPort, "127.0.0.1", () => {
-      server.off("error", reject);
-      resolve();
-    });
-  });
-  const address = server.address();
-  const port = typeof address === "object" && address !== null ? address.port : requestedPort;
-  return {
-    redirectUri: `http://127.0.0.1:${port}/callback`,
-    code: codePromise,
-    close: () =>
-      new Promise<void>((resolve) => {
-        server.close(() => resolve());
-        server.closeAllConnections?.();
-      }),
-  };
+  return modeRaw;
 }
 
 function printSessionSummary(session: BelfrySession, action: string): void {
@@ -246,6 +119,253 @@ function printSessionSummary(session: BelfrySession, action: string): void {
   if (session.nip05) console.log(`  nip05:  ${session.nip05}`);
   if (session.expiresAt) console.log(`  expires: ${session.expiresAt}`);
   console.log(`  session file: ${sessionPath()}`);
+}
+
+async function runCliBrowserAuth(
+  values: Record<string, string | boolean | undefined>,
+  domain: string,
+  origin: string,
+): Promise<BrowserAuthFlowResult> {
+  const mode = parseMode(values.mode);
+  const port = parsePortArg(values.port);
+  const timeoutMs = parseTimeoutMs(values.timeout);
+  const clientId = (values["client-id"] as string | undefined) || "openbelfry-mcp";
+  const nip05 = values.nip05 as string | undefined;
+  const noBrowser = Boolean(values["no-browser"] || values["no-open"]);
+  return runBrowserAuthFlow({
+    domain,
+    belfryOrigin: origin,
+    mode,
+    clientId,
+    port,
+    timeoutMs,
+    interactive: Boolean(values.interactive),
+    noBrowser,
+    nip05,
+    onStatus: (message) => console.log(message),
+  });
+}
+
+function printSignInCredentials(session: BelfrySession): void {
+  if (session.mode === "connect" && session.bunkerUrl) {
+    console.log("  Credential: bunker URL saved (not printed).");
+  }
+  if (session.mode === "oauth" && session.accessToken) {
+    console.log("  Credential: OAuth Bearer token saved (not printed).");
+  }
+}
+
+// ── MCP client config (setup) ─────────────────────────────────────────────────────────────
+type McpClientName = "claude" | "cursor" | "codex" | "opencode";
+const ALL_CLIENTS: readonly McpClientName[] = ["claude", "cursor", "codex", "opencode"];
+
+function isMcpClientName(value: string): value is McpClientName {
+  return (ALL_CLIENTS as readonly string[]).includes(value);
+}
+
+function cliEntryPath(): string {
+  const self = fileURLToPath(import.meta.url);
+  // When running from src via tsx, point configs at the built dist entry instead.
+  if (self.endsWith(".ts")) return resolve(dirname(self), "..", "dist", "cli.js");
+  return self;
+}
+
+function homeDir(): string {
+  return process.env.HOME?.trim() || homedir();
+}
+
+function clientConfigPath(client: McpClientName): string {
+  switch (client) {
+    case "claude":
+      return join(process.cwd(), ".mcp.json");
+    case "cursor":
+      return join(process.cwd(), ".cursor", "mcp.json");
+    case "codex":
+      return join(homeDir(), ".codex", "config.toml");
+    case "opencode":
+      return join(process.cwd(), "opencode.json");
+  }
+}
+
+function mcpServersJson(entry: string): string {
+  return JSON.stringify(
+    {
+      mcpServers: {
+        openbelfry: {
+          command: "node",
+          args: [entry],
+        },
+      },
+    },
+    null,
+    2,
+  );
+}
+
+function opencodeJson(entry: string): string {
+  return JSON.stringify(
+    {
+      mcp: {
+        openbelfry: {
+          type: "local",
+          command: ["node", entry],
+          enabled: true,
+        },
+      },
+    },
+    null,
+    2,
+  );
+}
+
+function tomlString(value: string): string {
+  return `"${value.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+}
+
+function codexToml(entry: string): string {
+  return `[mcp_servers.openbelfry]\ncommand = "node"\nargs = [${tomlString(entry)}]\n`;
+}
+
+function printClientConfig(client: McpClientName, entry: string): void {
+  const path = clientConfigPath(client);
+  switch (client) {
+    case "claude":
+      console.log(`# Claude Code (${path})`);
+      console.log(`claude mcp add openbelfry -- node ${entry}`);
+      console.log("");
+      console.log(mcpServersJson(entry));
+      break;
+    case "cursor":
+      console.log(`# Cursor (${path})`);
+      console.log(mcpServersJson(entry));
+      break;
+    case "codex":
+      console.log(`# Codex (${path})`);
+      console.log(codexToml(entry).trimEnd());
+      break;
+    case "opencode":
+      console.log(`# OpenCode (${path})`);
+      console.log(opencodeJson(entry));
+      break;
+  }
+  console.log("");
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function readJsonConfig(file: string): Record<string, unknown> {
+  if (!existsSync(file)) return {};
+  const text = readFileSync(file, "utf8");
+  if (!text.trim()) return {};
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw new Error(`Existing config ${file} is not valid JSON; refusing to overwrite.`);
+  }
+  if (!isPlainObject(parsed)) {
+    throw new Error(`Existing config ${file} is not a JSON object; refusing to overwrite.`);
+  }
+  return parsed;
+}
+
+function writeJsonConfig(file: string, update: (obj: Record<string, unknown>) => void): void {
+  mkdirSync(dirname(file), { recursive: true });
+  const obj = readJsonConfig(file);
+  update(obj);
+  writeFileSync(file, JSON.stringify(obj, null, 2) + "\n");
+}
+
+function writeCodexConfig(file: string, entry: string): void {
+  const existing = existsSync(file) ? readFileSync(file, "utf8") : "";
+  const out: string[] = [];
+  let skipping = false;
+  for (const line of existing.split(/\r?\n/)) {
+    if (/^\s*\[/.test(line)) {
+      const heading = line.trim();
+      if (heading === "[mcp_servers.openbelfry]") {
+        skipping = true;
+        continue;
+      }
+      skipping = false;
+    }
+    if (!skipping) out.push(line);
+  }
+  const head = out.join("\n").trimEnd();
+  const next = (head ? head + "\n\n" : "") + codexToml(entry);
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, next);
+}
+
+function writeClientConfig(client: McpClientName, entry: string): string {
+  const file = clientConfigPath(client);
+  if (client === "claude" || client === "cursor") {
+    writeJsonConfig(file, (obj) => {
+      const servers = isPlainObject(obj.mcpServers) ? { ...obj.mcpServers } : {};
+      servers.openbelfry = { command: "node", args: [entry] };
+      obj.mcpServers = servers;
+    });
+    return file;
+  }
+  if (client === "opencode") {
+    writeJsonConfig(file, (obj) => {
+      const mcp = isPlainObject(obj.mcp) ? { ...obj.mcp } : {};
+      mcp.openbelfry = { type: "local", command: ["node", entry], enabled: true };
+      obj.mcp = mcp;
+    });
+    return file;
+  }
+  writeCodexConfig(file, entry);
+  return file;
+}
+
+function parseClients(value: unknown): McpClientName[] {
+  const raw = ((value as string | undefined) ?? "all").trim().toLowerCase();
+  if (raw === "all") return [...ALL_CLIENTS];
+  if (raw === "none") return [];
+  if (!isMcpClientName(raw)) {
+    throw new Error(
+      "--client must be one of: claude, cursor, codex, opencode, all, none",
+    );
+  }
+  return [raw];
+}
+
+async function cmdSetup(values: Record<string, string | boolean | undefined>): Promise<void> {
+  const belfryArg = (values.belfry as string | undefined) ?? process.env.OPENBELFRY_DOMAIN;
+  if (!belfryArg) {
+    throw new Error("setup requires --belfry <domain>");
+  }
+  const { domain, origin } = normalizeBelfryInput(belfryArg);
+  const clients = parseClients(values.client);
+  const result = await runCliBrowserAuth(values, domain, origin);
+  const session = result.session;
+  printSessionSummary(session, "Signed in to");
+  printSignInCredentials(session);
+
+  if (clients.length === 0) {
+    console.log("No MCP client config requested (--client none).");
+    return;
+  }
+  const entry = cliEntryPath();
+  if (values["write-config"]) {
+    for (const client of clients) {
+      const file = writeClientConfig(client, entry);
+      console.log(`Wrote ${client} MCP config: ${file}`);
+      if (client === "claude") {
+        console.log(`  Or add via CLI: claude mcp add openbelfry -- node ${entry}`);
+      }
+    }
+    return;
+  }
+  console.log("");
+  console.log("MCP client configuration (paste into the file shown, or re-run with --write-config):");
+  console.log("");
+  for (const client of clients) {
+    printClientConfig(client, entry);
+  }
 }
 
 async function cmdLogin(values: Record<string, string | boolean | undefined>): Promise<void> {
@@ -320,110 +440,9 @@ async function cmdLogin(values: Record<string, string | boolean | undefined>): P
     return;
   }
 
-  const modeRaw = (values.mode as string | undefined) ?? "connect";
-  if (modeRaw !== "connect" && modeRaw !== "oauth") {
-    throw new Error('--mode must be "connect" or "oauth"');
-  }
-  const mode: Exclude<AuthMode, "headless"> = modeRaw;
-  const endpoints = computeAuthEndpoints(origin, domain, discovery, mode);
-  const requestedPort = values.port ? Number.parseInt(String(values.port), 10) : 0;
-  if (!Number.isFinite(requestedPort) || requestedPort < 0 || requestedPort > 65535) {
-    throw new Error("--port must be a valid TCP port (0 = ephemeral)");
-  }
-  const verifier = generateCodeVerifier();
-  const challenge = generateCodeChallenge(verifier);
-  const state = generateState();
-  const callback = await startCallbackServer(requestedPort, state);
-
-  const authUrl = new URL(endpoints.authorizeUrl);
-  authUrl.searchParams.set("client_id", clientId);
-  authUrl.searchParams.set("redirect_uri", callback.redirectUri);
-  authUrl.searchParams.set("state", state);
-  authUrl.searchParams.set("code_challenge", challenge);
-  authUrl.searchParams.set("code_challenge_method", "S256");
-  authUrl.searchParams.set("scope", "policy:belfry-event");
-
-  console.log(`Sign in to ${domain} (${mode}) with PKCE S256.`);
-  console.log(`Open this URL in a browser:\n${authUrl.toString()}\n`);
-  console.log(`Waiting for the callback on ${callback.redirectUri} ...`);
-  if (!values["no-open"]) openBrowser(authUrl.toString());
-
-  let timer: NodeJS.Timeout | undefined;
-  let code: string;
-  try {
-    const timeout = new Promise<never>((_, reject) => {
-      timer = setTimeout(
-        () => reject(new Error("Timed out waiting for the sign-in callback (5 minutes).")),
-        5 * 60 * 1000,
-      );
-      timer.unref?.();
-    });
-    code = await Promise.race([callback.code, timeout]);
-  } finally {
-    if (timer) clearTimeout(timer);
-    await callback.close();
-  }
-
-  const tokenRes = await fetch(endpoints.tokenUrl, {
-    method: "POST",
-    headers: { Accept: "application/json", "Content-Type": "application/json" },
-    body: JSON.stringify({
-      grant_type: "authorization_code",
-      code,
-      client_id: clientId,
-      redirect_uri: callback.redirectUri,
-      code_verifier: verifier,
-    }),
-  });
-  const body = (await tokenRes.json().catch(() => ({}))) as Record<string, unknown>;
-  if (!tokenRes.ok) {
-    const detail =
-      (typeof body.error_description === "string" && body.error_description) ||
-      (typeof body.message === "string" && body.message) ||
-      (typeof body.error === "string" && body.error) ||
-      `${tokenRes.status} ${tokenRes.statusText}`;
-    throw new Error(`Token exchange failed: ${detail}`);
-  }
-  const responsePubkey =
-    typeof body.pubkey === "string" && body.pubkey
-      ? body.pubkey.toLowerCase()
-      : undefined;
-  const expiresIn = typeof body.expires_in === "number" ? body.expires_in : undefined;
-  const session: BelfrySession = {
-    version: 1,
-    domain,
-    belfryOrigin: origin,
-    apiBaseUrl,
-    mode,
-    createdAt: new Date().toISOString(),
-    clientId,
-    pubkey: responsePubkey,
-    npub:
-      typeof body.npub === "string" && body.npub
-        ? body.npub
-        : responsePubkey
-          ? hexToNpub(responsePubkey) ?? undefined
-          : undefined,
-    nip05,
-    bunkerUrl: typeof body.bunker_url === "string" ? body.bunker_url : undefined,
-    tokenType: typeof body.token_type === "string" ? body.token_type : undefined,
-    scope: typeof body.scope === "string" ? body.scope : undefined,
-    accessToken: typeof body.access_token === "string" ? body.access_token : undefined,
-    refreshToken: typeof body.refresh_token === "string" ? body.refresh_token : undefined,
-    expiresAt: expiresIn ? new Date(Date.now() + expiresIn * 1000).toISOString() : undefined,
-    authorizeUrl: endpoints.authorizeUrl,
-    tokenUrl: endpoints.tokenUrl,
-    revokeUrl: endpoints.revokeUrl,
-    logoutUrl: endpoints.logoutUrl,
-  };
-  saveSession(session);
-  printSessionSummary(session, "Signed in to");
-  if (mode === "connect" && session.bunkerUrl) {
-    console.log("  Credential: bunker URL saved (not printed).");
-  }
-  if (mode === "oauth" && session.accessToken) {
-    console.log("  Credential: OAuth Bearer token saved (not printed).");
-  }
+  const result = await runCliBrowserAuth(values, domain, origin);
+  printSessionSummary(result.session, "Signed in to");
+  printSignInCredentials(result.session);
 }
 
 async function cmdLogout(): Promise<void> {
@@ -477,7 +496,7 @@ function cmdStatus(): void {
   if (!session) {
     console.log("Signed in: no");
     console.log(`Session file: ${file} (not found)`);
-    console.log(`Run: ${loginCommand()}`);
+    console.log(`Run: ${setupCommand()}`);
     return;
   }
   const expired = isExpired(session);
@@ -494,7 +513,7 @@ function cmdStatus(): void {
     `Credentials present: accessToken=${Boolean(session.accessToken)}, refreshToken=${Boolean(session.refreshToken)}, bunkerUrl=${Boolean(session.bunkerUrl)}, nip98SecretKey=${Boolean(session.nip98SecretKey)}`,
   );
   console.log(`Session file: ${file}`);
-  if (expired) console.log(`Run: ${loginCommand(session.domain)}`);
+  if (expired) console.log(`Run: ${setupCommand(session.domain)}`);
 }
 
 function cmdBuildIndex(values: Record<string, string | boolean | undefined>): void {
@@ -519,6 +538,11 @@ async function main(): Promise<void> {
       port: { type: "string" },
       belfry: { type: "string" },
       "client-id": { type: "string" },
+      client: { type: "string" },
+      "write-config": { type: "boolean" },
+      interactive: { type: "boolean" },
+      "no-browser": { type: "boolean" },
+      timeout: { type: "string" },
       mode: { type: "string" },
       token: { type: "string" },
       pubkey: { type: "string" },
@@ -559,6 +583,10 @@ async function main(): Promise<void> {
       return;
     }
     await startStdioServer();
+    return;
+  }
+  if (command === "setup") {
+    await cmdSetup(values);
     return;
   }
   if (command === "login") {

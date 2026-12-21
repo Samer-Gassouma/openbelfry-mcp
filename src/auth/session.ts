@@ -4,7 +4,7 @@
  * Session file: ~/.config/openbelfry-mcp/session.json (override with OPENBELFRY_SESSION_PATH),
  * mode 0600. Tokens, bunker URLs and optional signing keys live only in that file.
  * Everything in the authenticated tool path is fail-closed: a missing, malformed or expired
- * session throws an AuthError with the login command instead of making an unauthenticated call.
+ * session throws an AuthError with the setup command instead of making an unauthenticated call.
  */
 import { createHash, randomBytes } from "node:crypto";
 import {
@@ -67,8 +67,13 @@ export class AuthError extends Error {
   }
 }
 
+export function setupCommand(domain?: string): string {
+  return `openbelfry-mcp setup --belfry ${domain || "<domain>"}`;
+}
+
+/** Backwards-compatible alias: setup and login share the same browser auth flow. */
 export function loginCommand(domain?: string): string {
-  return `openbelfry-mcp login --belfry ${domain || "<domain>"}`;
+  return setupCommand(domain);
 }
 
 /** Resolve the session file path, respecting OPENBELFRY_SESSION_PATH. */
@@ -186,7 +191,7 @@ export function loadSession(): BelfrySession | null {
   } catch (error) {
     throw new AuthError(
       `Session file ${file} is not valid JSON (${(error as Error).message}). ` +
-        `Run: ${loginCommand()}`,
+        `Run: ${setupCommand()}`,
       "invalid_session",
     );
   }
@@ -195,7 +200,7 @@ export function loadSession(): BelfrySession | null {
   } catch (error) {
     if (error instanceof AuthError) {
       throw new AuthError(
-        `${error.message} Run: ${loginCommand()}`,
+        `${error.message} Run: ${setupCommand()}`,
         "invalid_session",
       );
     }
@@ -255,21 +260,21 @@ export function requireSession(nowMs: number = Date.now()): BelfrySession {
   const session = loadSession();
   if (!session) {
     throw new AuthError(
-      `Not signed in to Belfry. Run: ${loginCommand()}`,
+      `Not signed in to Belfry. Run: ${setupCommand()}`,
       "not_authenticated",
     );
   }
   if (isExpired(session, nowMs)) {
     throw new AuthError(
       `Belfry session for ${session.domain} expired at ${session.expiresAt}. ` +
-        `Run: ${loginCommand(session.domain)}`,
+        `Run: ${setupCommand(session.domain)}`,
       "expired",
     );
   }
   if (!hasCredentials(session)) {
     throw new AuthError(
       `Belfry session for ${session.domain} has no usable credentials. ` +
-        `Run: ${loginCommand(session.domain)}`,
+        `Run: ${setupCommand(session.domain)}`,
       "unauthenticated",
     );
   }

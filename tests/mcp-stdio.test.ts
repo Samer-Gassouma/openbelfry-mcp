@@ -23,6 +23,7 @@ const APP_NAME_QUOTED = 'Belfry Chat, "Test"';
 
 const TOOL_NAMES = [
   "check_pass",
+  "connect_belfry",
   "export_data_csv",
   "get_api_endpoints",
   "get_architecture",
@@ -268,7 +269,7 @@ afterEach(async () => {
 });
 
 describe("MCP protocol over stdio (real built server)", () => {
-  it("registers all 9 tools with schemas", async () => {
+  it("registers all 10 tools with schemas", async () => {
     const sessionPath = tempSessionPath();
     await withClient(sessionPath, async (client) => {
       const listed = await client.listTools();
@@ -404,7 +405,7 @@ describe("MCP protocol over stdio (real built server)", () => {
         const result = await client.callTool({ name, arguments: { ...args } });
         expect(result.isError).toBe(true);
         const text = textOf(result);
-        expect(text).toContain("openbelfry-mcp login");
+        expect(text).toContain("openbelfry-mcp setup");
         expect(text).toContain("Not signed in");
       }
     });
@@ -423,7 +424,7 @@ describe("MCP protocol over stdio (real built server)", () => {
       expect(result.isError).toBe(true);
       const text = textOf(result);
       expect(text).toContain("expired");
-      expect(text).toContain("openbelfry-mcp login");
+      expect(text).toContain("openbelfry-mcp setup");
     });
   }, 20_000);
 
@@ -541,6 +542,53 @@ describe("MCP protocol over stdio (real built server)", () => {
     expect(meRequests.length).toBeGreaterThan(0);
     expect(meRequests.every((r) => r.authorization === `Bearer ${TOKEN}`)).toBe(true);
   }, 30_000);
+
+  it("connect_belfry returns setup guidance when unauthenticated and session info when authenticated", async () => {
+    // Unauthenticated: structured guidance, no blocking, no error.
+    const noSessionPath = tempSessionPath();
+    await withClient(noSessionPath, async (client) => {
+      const result = await client.callTool({
+        name: "connect_belfry",
+        arguments: { domain: "example.org" },
+      });
+      expect(result.isError).toBeFalsy();
+      const body = JSON.parse(textOf(result)) as Record<string, unknown>;
+      expect(body.authenticated).toBe(false);
+      expect(body.domain).toBe("example.org");
+      expect(body.mode).toBe("connect");
+      expect(body.command).toBe("openbelfry-mcp setup --belfry example.org");
+      expect(body.authorizeUrl).toBe("https://belfry.example.org/connect/authorize");
+      expect(body.approvalUrl).toBe("https://belfry.example.org/apps");
+      expect(Array.isArray(body.instructions)).toBe(true);
+      expect((body.instructions as string[]).join("\n")).toContain(
+        "openbelfry-mcp setup --belfry example.org",
+      );
+
+      const oauth = await client.callTool({
+        name: "connect_belfry",
+        arguments: { domain: "example.org", mode: "oauth" },
+      });
+      expect(oauth.isError).toBeFalsy();
+      const oauthBody = JSON.parse(textOf(oauth)) as Record<string, unknown>;
+      expect(oauthBody.authorizeUrl).toBe("https://apps.example.org/api/oauth/authorize");
+    });
+
+    // Authenticated: returns session summary.
+    const sessionPath = tempSessionPath();
+    const session = mockSession("http://127.0.0.1:1");
+    writeSessionFile(sessionPath, session);
+    await withClient(sessionPath, async (client) => {
+      const result = await client.callTool({ name: "connect_belfry", arguments: {} });
+      expect(result.isError).toBeFalsy();
+      const body = JSON.parse(textOf(result)) as Record<string, unknown>;
+      expect(body.authenticated).toBe(true);
+      expect(body.domain).toBe("belfry.test");
+      expect(body.pubkey).toBe(PUBKEY);
+      expect(body.npub).toBe(NPUB);
+      expect(body.mode).toBe("oauth");
+      expect(body.expiresAt).toBe(session.expiresAt);
+    });
+  }, 20_000);
 
   it("status hides secrets and logout revokes + removes the session", async () => {
     const mock = await startMockBelfry();

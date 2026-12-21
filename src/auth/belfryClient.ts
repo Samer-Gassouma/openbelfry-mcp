@@ -10,7 +10,7 @@
  *   (kind 27235, Authorization: Nostr <base64>) for /api/me, /api/whois, /api/me/sessions;
  *   Bearer access token for POST /api/nostr (appsignin.py).
  */
-import { AuthError, loginCommand, type AuthMode, type BelfrySession } from "./session.js";
+import { AuthError, setupCommand, type AuthMode, type BelfrySession } from "./session.js";
 import { hexToNpub, nip98Authorization, signNip98Event } from "../utils/nostr.js";
 
 export type FetchLike = (url: string, init?: RequestInit) => Promise<Response>;
@@ -315,7 +315,7 @@ export class BelfryClient {
     if (this.session.accessToken) return `Bearer ${this.session.accessToken}`;
     throw new AuthError(
       `Belfry session for ${this.session.domain} has no Bearer token or NIP-98 signing key. ` +
-        `Run: ${loginCommand(this.session.domain)}`,
+        `Run: ${setupCommand(this.session.domain)}`,
       "unauthenticated",
     );
   }
@@ -345,7 +345,7 @@ export class BelfryClient {
   async rpc<R = unknown>(method: string, params: unknown[]): Promise<R> {
     if (!this.session.accessToken) {
       throw new AuthError(
-        `This session has no OAuth access token for /api/nostr. Run: ${loginCommand(this.session.domain)}`,
+        `This session has no OAuth access token for /api/nostr. Run: ${setupCommand(this.session.domain)}`,
         "unauthenticated",
       );
     }
@@ -382,7 +382,7 @@ export class BelfryClient {
       });
     }
     throw new AuthError(
-      `Session for ${this.session.domain} has no pubkey. Run: ${loginCommand(this.session.domain)}`,
+      `Session for ${this.session.domain} has no pubkey. Run: ${setupCommand(this.session.domain)}`,
       "unauthenticated",
     );
   }

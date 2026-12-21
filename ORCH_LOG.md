@@ -78,3 +78,69 @@ Command: `npm run typecheck && npm run build && npm test`
 
 Result: typecheck clean, build clean, 36/36 tests passing in ~3.5s (< 10s target). No git
 initialization or commits were performed.
+
+### 6. Browser-based Belfry Sign-In setup & login flow (browserFlow upgrade)
+- **New `src/auth/browserFlow.ts`**: `runBrowserAuthFlow(options)` shared by `setup` and `login`.
+  - Discovery (`GET /.well-known/belfry.json`) with `belfryOrigin` / `appsOrigin` /
+    `discoveryUrl` overrides for local/mock tests; supports `connect` and `oauth` endpoints.
+  - Ephemeral `127.0.0.1` callback server (`/callback`, port `0` default or `--port <n>`) that
+    always closes cleanly via `server.closeAllConnections?.()`.
+  - `openBrowser(url)` helper (`xdg-open` / `open` / `cmd /c start "" <url>`) skipped with
+    `noBrowser` (`--no-browser`) or when the test hook `onAuthorizeUrl` is provided.
+  - Silent-first `prompt=none` flow with PKCE S256 + random state. On immediate code callback:
+    strict constant-time `state` check, code+verifier exchange at `/connect/token` (or
+    `/api/oauth/token`), 0600 session save, self-contained HTTP 200 HTML page
+    `Signed in to OpenBelfry as <npub> — you can close this tab.`
+  - `error=login_required` fallback: validates state first, generates a fresh PKCE
+    verifier/challenge and fresh state, responds `302 Found` straight to the interactive
+    authorize URL without `prompt=none`, then completes the interactive callback.
+  - State mismatch on either `?code=...` or `?error=login_required` returns HTTP 400 HTML
+    (CSRF) with no redirect and saves no session. Other OAuth errors / timeouts serve HTML error
+    pages and reject with the direct interactive sign-in URL plus the
+    `https://belfry.<domain>/apps` admin approval note.
+- **CLI (`src/cli.ts`)**:
+  - New `openbelfry-mcp setup --belfry <domain> [--mode connect|oauth]
+    [--client claude|cursor|codex|opencode|all|none] [--write-config] [--interactive]
+    [--no-browser] [--port <n>] [--timeout <sec>]` runs the shared flow, then prints or writes
+    ready-to-paste MCP configs (Claude command/JSON, Cursor JSON, Codex TOML, OpenCode JSON).
+  - `openbelfry-mcp login` uses the same `runBrowserAuthFlow` while preserving headless
+    `--token` / `--pubkey` / `--bunker-url` / `--nip98-secret` / `--expires-at` flags.
+  - `status` / error guidance now points at `openbelfry-mcp setup --belfry <domain>`.
+- **MCP tools (`src/tools/authTools.ts`, `src/server.ts`)**:
+  - `whoami`, `check_pass`, `export_data_csv` remain strictly fail-closed (`isError: true`) with
+    updated setup-command guidance.
+  - Added non-blocking `connect_belfry({ domain?, mode? })`: returns
+    `{authenticated: true, domain, pubkey, npub, mode, expiresAt}` for a valid session, else
+    structured setup instructions with the exact CLI command and Belfry authorize URL.
+  - Server instructions updated to 10 tools.
+- **Tests**:
+  - New `tests/setup-flow.test.ts` (7 tests) against a real local mock Belfry HTTP server:
+    silent logged-in flow (session 0600 + npub HTML + PKCE verification), `login_required` ->
+    automatic 302 to interactive URL with fresh state/challenge/verifier, state mismatch on
+    `?code` and on `?error=login_required` (HTTP 400, no session, no redirect), `--interactive`
+    skipping `prompt=none`, `access_denied` error HTML/rejection with direct URL + approval
+    note, and timeout cleanup.
+  - `tests/mcp-stdio.test.ts` now verifies all 10 tools registered and exercises
+    `connect_belfry` unauthenticated guidance + authenticated session summary.
+  - `tests/auth.test.ts` and fail-closed assertions updated to `openbelfry-mcp setup`.
+- **Docs**: `README.md` rewritten to lead with the 1-command `openbelfry-mcp setup --belfry
+  <domain>` browser auth + MCP setup flow, explaining `prompt=none` silent session reuse vs
+  interactive fallback, all options/clients, and all 10 tools.
+
+Final verification: `npm run typecheck && npm run build && npm test`
+
+```
+ ✓ tests/csv.test.ts (6 tests)
+ ✓ tests/bm25.test.ts (8 tests)
+ ✓ tests/auth.test.ts (16 tests)
+ ✓ tests/setup-flow.test.ts (7 tests)
+ ✓ tests/mcp-stdio.test.ts (7 tests)
+
+ Test Files  5 passed (5)
+      Tests  44 passed (44)
+   Duration  ~4.9s
+```
+
+CLI smoke test (`setup --no-browser --client claude` against a local mock Belfry) also passed:
+`prompt=none` silent reuse, session saved in `connect` mode with bunker URL, config printed.
+No git init/commit performed.

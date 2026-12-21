@@ -1,10 +1,91 @@
 # openbelfry-mcp
 
-Lightweight MCP server for OpenBelfry. Six low-token context tools grounded in `data/index.json`
-(architecture, repo maps, API catalog, auth spec, BM25 doc search, feature recipes) and three
-fail-closed authenticated Belfry tools (`whoami`, `check_pass`, `export_data_csv`).
+Lightweight MCP server for OpenBelfry: six low-token context tools grounded in `data/index.json`
+and four Belfry auth tools (`connect_belfry` plus fail-closed `whoami`, `check_pass`,
+`export_data_csv`).
 
-## 1-minute install & build
+## One-command setup: browser sign-in + MCP config
+
+```bash
+openbelfry-mcp setup --belfry example.org
+```
+
+`setup` does the whole flow in one go:
+
+1. Discovers `GET https://<domain>/.well-known/belfry.json` (endpoints under `sign_in.connect`,
+   API base, console/apps origins).
+2. Starts an ephemeral local callback server on `127.0.0.1`
+   (`http://127.0.0.1:<port>/callback`) with PKCE S256 (`code_verifier`, `code_challenge`) and a
+   random `state`.
+3. Opens the browser at Belfry's authorize endpoint with **`prompt=none` first**:
+   - **Already signed in to Belfry in this browser:** Belfry immediately redirects back to
+     `/callback?code=...&state=...`. The CLI validates `state` strictly, exchanges the code +
+     verifier at `/connect/token` (or `/api/oauth/token`), saves the session to
+     `~/.config/openbelfry-mcp/session.json` with `0600` permissions, and serves a
+     self-contained HTML page: `Signed in to OpenBelfry as <npub> — you can close this tab.`
+   - **Not signed in yet (`error=login_required`):** the CLI validates the callback `state`,
+     generates a fresh PKCE pair + fresh `state`, and immediately answers with
+     `302 Found` to the interactive authorize URL **without** `prompt=none`. The browser lands
+     directly on Belfry's Sign-In page (email code, passkey, or one-tap) with no terminal
+     interaction. The interactive callback is then validated, exchanged, saved, and confirmed
+     with the same HTML page.
+   - **Other errors / unapproved app / timeout:** a clear HTML error page is served and the CLI
+     exits non-zero with the direct interactive sign-in URL and a note that new apps may need
+     admin approval at `https://belfry.<domain>/apps`. State mismatches always return HTTP 400
+     (CSRF protection) and never save a session.
+4. Prints ready-to-paste MCP client config for Claude Code, Cursor, Codex and OpenCode (or
+   writes it with `--write-config`).
+
+### `setup` options
+
+```
+openbelfry-mcp setup --belfry <domain> [--mode connect|oauth]
+  [--client claude|cursor|codex|opencode|all|none] [--write-config]
+  [--interactive] [--no-browser] [--port <n>] [--timeout <sec>]
+```
+
+| Option | Meaning |
+| --- | --- |
+| `--belfry <domain>` | Belfry domain (or full `https://` URL for local/mock testing). Also read from `OPENBELFRY_DOMAIN`. |
+| `--mode connect\|oauth` | `connect` (default) uses `belfry.<domain>/connect/{authorize,token}` and saves a `bunkerUrl`; `oauth` uses `apps.<domain>/api/oauth/*` and saves Bearer `accessToken` + `refreshToken`. |
+| `--client <name>` | `claude`, `cursor`, `codex`, `opencode`, `all` (default), or `none`. |
+| `--write-config` | Write config files instead of only printing snippets: Claude `.mcp.json`, Cursor `.cursor/mcp.json`, Codex `~/.codex/config.toml`, OpenCode `opencode.json`. |
+| `--interactive` | Skip `prompt=none` and go straight to Belfry's interactive sign-in page. |
+| `--no-browser` | Do not launch a browser; print the authorize URL instead. |
+| `--port <n>` | Local callback port (default `0` = ephemeral). |
+| `--timeout <sec>` | Overall sign-in timeout in seconds (default `180`). |
+
+Other flags: `--client-id <id>` (default `openbelfry-mcp`) and `--nip05 <name@domain>`.
+
+### `login` (same flow, plus headless flags)
+
+`openbelfry-mcp login --belfry <domain>` uses the exact same `runBrowserAuthFlow` as `setup`
+(same silent `prompt=none` first, automatic redirect to interactive sign-in on
+`login_required`, state validation, 0600 session save) and also keeps headless flags:
+
+```bash
+# Browser sign-in (same flow as setup)
+openbelfry-mcp login --belfry example.org --mode oauth
+
+# Headless (no browser): save token/pubkey/bunker/NIP-98 key directly
+openbelfry-mcp login --belfry example.org --token <token> --pubkey <64-hex>
+openbelfry-mcp login --belfry example.org --bunker-url 'bunker://...' --pubkey <64-hex>
+
+# Show auth state without printing secrets
+openbelfry-mcp status
+
+# Revoke the token (best effort) and delete the local session
+openbelfry-mcp logout
+```
+
+Headless flags: `--token`, `--pubkey`, `--bunker-url`, `--nip98-secret`, `--expires-at`.
+
+The session is stored at `~/.config/openbelfry-mcp/session.json` (mode `0600`; override with
+`OPENBELFRY_SESSION_PATH`). A bare 2-label domain like `belfry.sh` is kept as-is; service
+prefixes (`belfry.`, `apps.`, `pass.`, …) are stripped only for 3+ label hostnames
+(`belfry.valleyofthecommons.com` → `valleyofthecommons.com`).
+
+## Install & build
 
 ```bash
 cd /home/ivan/openbelfry-dev-kit/openbelfry-mcp
@@ -18,30 +99,6 @@ npm install && npm run index && npm run build
 
 Checks: `npm run typecheck && npm test`.
 
-## Sign in to a Belfry (CLI)
-
-```bash
-# OAuth 2.0 + PKCE S256 browser sign-in (default --mode connect)
-node dist/cli.js login --belfry example.org
-
-# OAuth mode (Bearer + refresh token via apps.<domain>/api/oauth/*)
-node dist/cli.js login --belfry example.org --mode oauth
-
-# Headless (no browser): save a token/pubkey/bunker/NIP-98 key directly
-node dist/cli.js login --belfry example.org --token <token> --pubkey <64-hex>
-
-# Show auth state without printing secrets
-node dist/cli.js status
-
-# Revoke the token (best effort) and delete the local session
-node dist/cli.js logout
-```
-
-The session is stored at `~/.config/openbelfry-mcp/session.json` (mode `0600`; override with
-`OPENBELFRY_SESSION_PATH`). A bare 2-label domain like `belfry.sh` is kept as-is; service
-prefixes (`belfry.`, `apps.`, `pass.`, …) are stripped only for 3+ label hostnames
-(`belfry.valleyofthecommons.com` → `valleyofthecommons.com`).
-
 ### HTTP transport
 
 Default transport is stdio (used by MCP clients below). For Streamable HTTP:
@@ -53,7 +110,9 @@ node /home/ivan/openbelfry-dev-kit/openbelfry-mcp/dist/cli.js --http --port 3456
 
 ## MCP client configuration
 
-All snippets run the built stdio server with `node /home/ivan/openbelfry-dev-kit/openbelfry-mcp/dist/cli.js`.
+`openbelfry-mcp setup --belfry <domain> [--client ...] [--write-config]` prints or writes these
+for you. Manual snippets (all run the built stdio server with
+`node /home/ivan/openbelfry-dev-kit/openbelfry-mcp/dist/cli.js`):
 
 ### Claude Code
 
@@ -115,7 +174,7 @@ args = ["/home/ivan/openbelfry-dev-kit/openbelfry-mcp/dist/cli.js"]
 }
 ```
 
-## Tools (9)
+## Tools (10)
 
 | Tool | Auth | What it does |
 | --- | --- | --- |
@@ -125,13 +184,16 @@ args = ["/home/ivan/openbelfry-dev-kit/openbelfry-mcp/dist/cli.js"]
 | `get_api_endpoints` | None | Verified endpoint catalog (method, path, host, service, auth, purpose, source); optional filter. |
 | `search_docs` | None | Local BM25 search over indexed OpenBelfry docs; compact excerpts (≤240 chars) only. |
 | `get_feature_recipe` | None | Files to touch, checklist and test commands for `add-onboarding-endpoint`, `add-chat-tab`, `integrate-belfry-signin`, `export-csv`. |
+| `connect_belfry` | None (checks session) | Returns `{authenticated: true, domain, pubkey, npub, mode, expiresAt}` when a valid session exists; otherwise returns structured setup instructions with `openbelfry-mcp setup --belfry <domain>` and the Belfry authorize endpoint URL (never blocks stdio). |
 | `whoami` | Session | Authenticated member profile, NIP-05, membership, passes, and belfry discovery summary. |
 | `check_pass` | Session | Active pass check for self (`/api/v1/me`) or another 64-hex pubkey (`/api/v1/whois` + guardrail fallback). |
 | `export_data_csv` | Session | RFC 4180 CSV export of `summary`, `profile`, `passes`, or `sessions`. |
 
-Authenticated tools fail closed: no session, an expired session, or missing credentials returns
-an error telling the caller to run `openbelfry-mcp login --belfry <domain>` — they never make an
-unauthenticated request.
+`whoami`, `check_pass` and `export_data_csv` are strictly fail-closed: no session, an expired
+session, or missing credentials returns `isError: true` telling the caller to run
+`openbelfry-mcp setup --belfry <domain>` — they never make an unauthenticated request.
+`connect_belfry` is the non-blocking discovery/guidance tool for agents: call it first when
+unauthenticated, then ask the user to run the printed setup command in a terminal.
 
 ## Refreshing the context index
 

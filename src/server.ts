@@ -14,7 +14,7 @@ export function createMcpServer(): McpServer {
     { name: SERVER_NAME, version: SERVER_VERSION },
     {
       instructions:
-        "OpenBelfry MCP: 6 grounded context tools (get_architecture, get_repo_map, get_auth_flow, get_api_endpoints, search_docs, get_feature_recipe) and 3 authenticated Belfry tools (whoami, check_pass, export_data_csv). Authenticated tools fail closed until `openbelfry-mcp login --belfry <domain>` saves a session.",
+        "OpenBelfry MCP: 6 grounded context tools (get_architecture, get_repo_map, get_auth_flow, get_api_endpoints, search_docs, get_feature_recipe) and 4 Belfry auth tools (connect_belfry plus fail-closed whoami, check_pass, export_data_csv). Authenticated tools fail closed until `openbelfry-mcp setup --belfry <domain>` completes the browser sign-in and saves a session.",
     },
   );
   registerContextTools(server);

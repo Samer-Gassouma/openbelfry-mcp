@@ -147,7 +147,7 @@ describe("expiry and fail-closed requireSession", () => {
       requireSession();
     } catch (error) {
       expect((error as AuthError).code).toBe("not_authenticated");
-      expect((error as Error).message).toContain("openbelfry-mcp login");
+      expect((error as Error).message).toContain("openbelfry-mcp setup");
       expect((error as Error).message).toContain("--belfry");
     }
   });
@@ -160,7 +160,7 @@ describe("expiry and fail-closed requireSession", () => {
     } catch (error) {
       expect((error as AuthError).code).toBe("expired");
       expect((error as Error).message).toContain("expired");
-      expect((error as Error).message).toContain("openbelfry-mcp login --belfry belfry.example");
+      expect((error as Error).message).toContain("openbelfry-mcp setup --belfry belfry.example");
     }
   });
 
